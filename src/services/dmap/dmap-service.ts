@@ -233,6 +233,12 @@ const IN_LIST_REQUEST_LINE_BUDGET = 3800;
  */
 const BREAKDOWN_CONCURRENCY = 3;
 
+/** Non-broad Superfund proximity partitions in flight at once. */
+const PROXIMITY_CONCURRENCY = 3;
+
+/** Broad Superfund proximity latitude bands in flight at once. */
+const BROAD_PROXIMITY_CONCURRENCY = 8;
+
 /**
  * One budget for every DMAP request a service call chains — a TRI search and its breakdown chunks,
  * a ZIP's system read and its violation checks, every retry and backoff — so the call settles
@@ -1145,7 +1151,7 @@ export class DmapService {
         if (partition.done) return;
         const { latPrefix, lonPrefix } = partition.value;
         const seen = new Set<string>();
-        for (let first = 1; ; first += pageRows) {
+        for (let first = 1; !signal.aborted; first += pageRows) {
           const page = await this.fetchTable<RawSemsSite>(
             this.buildTableUrl(
               'sems',
@@ -1200,7 +1206,11 @@ export class DmapService {
         }
       }
     };
-    const workers = Array.from({ length: broad ? Math.min(8, partitions.length) : 1 }, async () => {
+    const concurrency = Math.min(
+      broad ? BROAD_PROXIMITY_CONCURRENCY : PROXIMITY_CONCURRENCY,
+      partitions.length,
+    );
+    const workers = Array.from({ length: concurrency }, async () => {
       try {
         await scan();
       } catch (error) {

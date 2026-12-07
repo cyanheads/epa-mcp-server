@@ -240,4 +240,256 @@ describe('Superfund proximity contracts', () => {
     expect(aborted).toBe(8);
     expect(active).toBe(0);
   });
+
+  it('reads non-broad multi-partition proximity circles with at most 3 concurrent workers', async () => {
+    let active = 0;
+    let peak = 0;
+    const urls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      urls.push(String(input));
+      active++;
+      peak = Math.max(peak, active);
+      await Promise.resolve();
+      active--;
+      return Response.json([]);
+    });
+    const service = new DmapService({} as AppConfig, {} as StorageService);
+    expect(
+      await service.searchSuperfund(
+        { latitude: 46.5, longitude: -119.4, radiusMiles: 50 },
+        createMockContext(),
+      ),
+    ).toEqual({ items: [], totalCount: 0 });
+    expect(urls).toHaveLength(9);
+    expect(urls.every((url) => url.includes('/primary_longitude_decimal_val/'))).toBe(true);
+    expect(urls.every((url) => url.endsWith('/1:500/json'))).toBe(true);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(active).toBe(0);
+  });
+
+  it('ranks multi-partition non-broad sites deterministically despite out-of-order completion and multi-page cells', async () => {
+    const page1Far = Array.from({ length: 500 }, (_, i) => ({
+      site_id: `FAR${String(i).padStart(4, '0')}`,
+      name: `Far ${i}`,
+      primary_latitude_decimal_val: '46.9',
+      primary_longitude_decimal_val: '-119.9',
+    }));
+    const urls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      urls.push(url);
+      // Partition 46/-119 settles after two microtasks and spans two 500-row pages.
+      if (url.includes('/beginsWith/46/and/primary_longitude_decimal_val/beginsWith/-119/')) {
+        await Promise.resolve();
+        await Promise.resolve();
+        if (url.endsWith('/1:500/json')) return Response.json(page1Far);
+        if (url.endsWith('/501:1000/json')) {
+          return Response.json([
+            {
+              site_id: 'SITE_A',
+              name: 'Closest A',
+              primary_latitude_decimal_val: '46.5',
+              primary_longitude_decimal_val: '-119.4',
+            },
+            {
+              site_id: 'TIE_B',
+              name: 'Tie B',
+              primary_latitude_decimal_val: '46.55',
+              primary_longitude_decimal_val: '-119.4',
+            },
+            {
+              site_id: 'TIE_A',
+              name: 'Tie A',
+              primary_latitude_decimal_val: '46.55',
+              primary_longitude_decimal_val: '-119.4',
+            },
+          ]);
+        }
+        return Response.json([]);
+      }
+      // Partition 47/-119 settles immediately with a duplicate of SITE_A, an in-radius site, and an out-of-radius site.
+      if (url.includes('/beginsWith/47/and/primary_longitude_decimal_val/beginsWith/-119/')) {
+        return Response.json([
+          {
+            site_id: 'SITE_A',
+            name: 'Closest A',
+            primary_latitude_decimal_val: '46.5',
+            primary_longitude_decimal_val: '-119.4',
+          },
+          {
+            site_id: 'SITE_C',
+            name: 'North Site',
+            primary_latitude_decimal_val: '47.0',
+            primary_longitude_decimal_val: '-119.4',
+          },
+          {
+            site_id: 'OUT_OF_RADIUS',
+            name: 'Too Far',
+            primary_latitude_decimal_val: '47.9',
+            primary_longitude_decimal_val: '-119.9',
+          },
+          {
+            site_id: 'NO_COORDS',
+            name: 'No Coords',
+          },
+        ]);
+      }
+      return Response.json([]);
+    });
+
+    initDmapService({} as AppConfig, {} as StorageService);
+    const result = await runToolContract(tool, {
+      latitude: 46.5,
+      longitude: -119.4,
+      radius_miles: 50,
+      offset: 1,
+      limit: 3,
+    });
+    expect(result.isError).toBeFalsy();
+    const expectedPageNotice =
+      'Showing sites 2–4 of 504 matching Superfund sites within the radius, nearest first.';
+    expect(result.structuredContent).toMatchObject({
+      sites: [{ siteId: 'TIE_A' }, { siteId: 'TIE_B' }, { siteId: 'SITE_C' }],
+      totalCount: 504,
+      nextOffset: 4,
+      notice: expect.stringContaining(expectedPageNotice),
+    });
+    expect(textOf(result.content)).toContain(expectedPageNotice);
+    expect(textOf(result.content)).toContain('TIE_A');
+    expect(textOf(result.content)).toContain('TIE_B');
+    expect(textOf(result.content)).toContain('SITE_C');
+    expect(textOf(result.content)).toContain(coverage);
+    expect(urls).toHaveLength(10);
+
+    const pastEnd = await runToolContract(tool, {
+      latitude: 46.5,
+      longitude: -119.4,
+      radius_miles: 50,
+      offset: 600,
+      limit: 10,
+    });
+    expect(pastEnd.isError).toBeFalsy();
+    expect(pastEnd.structuredContent).toMatchObject({
+      sites: [],
+      totalCount: 504,
+      notice: coverage,
+    });
+    expect(pastEnd.structuredContent).not.toHaveProperty('nextOffset');
+  });
+
+  it.each([
+    [400, JsonRpcErrorCode.InternalError, undefined],
+    [429, JsonRpcErrorCode.RateLimited, undefined],
+    [503, JsonRpcErrorCode.ServiceUnavailable, undefined],
+    ['deadline', JsonRpcErrorCode.Timeout, 'retry_deadline_exceeded'],
+    ['malformed', JsonRpcErrorCode.SerializationError, undefined],
+    ['repeated', JsonRpcErrorCode.ServiceUnavailable, undefined],
+  ] as const)(
+    'settles non-broad sibling workers after fatal upstream %s without partial sites',
+    async (failure, code, reason) => {
+      vi.useFakeTimers();
+      const repeatedPage = Array.from({ length: 500 }, (_, i) => ({
+        site_id: `R${i}`,
+        name: `Repeated ${i}`,
+        primary_latitude_decimal_val: '46.5',
+        primary_longitude_decimal_val: '-119.4',
+      }));
+      let firstPartitionUrl: string | undefined;
+      let firstPartitionAttempts = 0;
+      let starts = 0;
+      let active = 0;
+      let aborted = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const partitionKey = url.split('/sort/')[0];
+        if (firstPartitionUrl === undefined) firstPartitionUrl = partitionKey;
+        starts++;
+        if (partitionKey === firstPartitionUrl) {
+          firstPartitionAttempts++;
+          if (failure === 'repeated') return Response.json(repeatedPage);
+          if (failure === 'malformed') return new Response('{');
+          if (failure !== 'deadline') return new Response('failure', { status: failure });
+          if (firstPartitionAttempts === 1) return new Response('failure', { status: 503 });
+        }
+        active++;
+        try {
+          await new Promise<void>((_resolve, reject) =>
+            init!.signal!.addEventListener(
+              'abort',
+              () => {
+                aborted++;
+                reject(init!.signal!.reason);
+              },
+              { once: true },
+            ),
+          );
+        } finally {
+          active--;
+        }
+        return Response.json([]);
+      });
+
+      initDmapService({} as AppConfig, {} as StorageService);
+      const pending = runToolContract(tool, {
+        latitude: 46.5,
+        longitude: -119.4,
+        radius_miles: 50,
+      });
+      await vi.advanceTimersByTimeAsync(55_000);
+      const result = await pending;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code,
+          ...(reason && { data: { reason } }),
+        },
+      });
+      expect(result.structuredContent).not.toHaveProperty('sites');
+      expect(textOf(result.content)).toContain('Error');
+      expect(active).toBe(0);
+      expect(aborted).toBe(failure === 'deadline' ? 3 : 2);
+      // 3 initial workers (plus page 2 for repeated, or retries on partition 1); never more partitions.
+      expect(starts).toBeLessThanOrEqual(
+        failure === 429 || failure === 503 || failure === 'deadline' ? 8 : 4,
+      );
+    },
+  );
+
+  it('cancels all 3 in-flight non-broad workers without scheduling more partitions', async () => {
+    const controller = new AbortController();
+    let active = 0;
+    let starts = 0;
+    let aborted = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      starts++;
+      active++;
+      if (starts === 1) queueMicrotask(() => controller.abort());
+      return new Promise<Response>((_resolve, reject) =>
+        init!.signal!.addEventListener(
+          'abort',
+          () => {
+            aborted++;
+            active--;
+            reject(init!.signal!.reason);
+          },
+          { once: true },
+        ),
+      );
+    });
+    initDmapService({} as AppConfig, {} as StorageService);
+    const result = await runToolContract(
+      tool,
+      { latitude: 46.5, longitude: -119.4, radius_miles: 50 },
+      { context: { signal: controller.signal } },
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(result.structuredContent).not.toHaveProperty('sites');
+    expect(textOf(result.content)).toMatch(/abort/i);
+    expect(starts).toBe(3);
+    expect(aborted).toBe(3);
+    expect(active).toBe(0);
+  });
 });
