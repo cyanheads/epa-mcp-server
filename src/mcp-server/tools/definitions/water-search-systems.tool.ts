@@ -21,6 +21,8 @@ import {
   normalizeZip,
   optionalStateSchema,
   optionalZipSchema,
+  stateNoticeEnrichment,
+  stateNoticeTrailer,
 } from '@/mcp-server/tools/input-formats.js';
 import {
   clampLimit,
@@ -135,6 +137,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
   enrichment: {
     ...effectiveQueryEnrichment,
     ...pagingEnrichment,
+    ...stateNoticeEnrichment,
     guidance: z
       .string()
       .optional()
@@ -148,6 +151,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
   },
   enrichmentTrailer: {
     ...pagingTrailer,
+    ...stateNoticeTrailer,
     guidance: { render: formatNotice },
     notice: { render: formatNotice },
   },
@@ -184,7 +188,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
   ],
 
   async handler(input, ctx) {
-    const state = normalizeState(input.state);
+    const { state, notice: stateNotice } = normalizeState(input.state);
     const zipCode = normalizeZip(input.zip_code);
     const county = input.county?.trim() ? bareCountyName(input.county) : undefined;
     if (county && !state) {
@@ -200,6 +204,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
       tool: 'epa_water_search_systems',
     });
     if (limitNotice) ctx.enrich({ limitNotice });
+    if (stateNotice) ctx.enrich({ stateNotice });
 
     ctx.log.info('epa_water_search_systems', {
       state,

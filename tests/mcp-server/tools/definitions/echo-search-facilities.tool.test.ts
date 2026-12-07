@@ -8,7 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { echoSearchFacilitiesTool } from '@/mcp-server/tools/definitions/echo-search-facilities.tool.js';
-import { describeLocationRendering, expectLinearCpu } from '../../../helpers.js';
+import { describeLocationRendering, expectLinearCpu, textOf } from '../../../helpers.js';
 
 const mockSearchFacilities = vi.fn();
 
@@ -303,7 +303,7 @@ describe('echoSearchFacilitiesTool', () => {
       expect(echoSearchFacilitiesTool.errors?.map((e) => e.reason)).not.toContain('invalid_state');
     });
 
-    it.each([{ state: 'Washington' }, { zip_code: '9810' }])('rejects %o at the schema', (args) => {
+    it.each([{ state: 'Narnia' }, { zip_code: '9810' }])('rejects %o at the schema', (args) => {
       expect(echoSearchFacilitiesTool.input.safeParse(args).success).toBe(false);
     });
 
@@ -322,9 +322,10 @@ describe('echoSearchFacilitiesTool', () => {
       const result = await runToolContract(echoSearchFacilitiesTool, args as never);
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ effectiveQuery });
+      expect(result.structuredContent).not.toHaveProperty('stateNotice');
     });
 
-    it.each([{ state: 'WA OR' }, { state: 'Washington' }, { state: 'W' }, { zip_code: '9810' }])(
+    it.each([{ state: 'WA OR' }, { state: 'Narnia' }, { state: 'W' }, { zip_code: '9810' }])(
       'rejects %o before any request, as 0.8.0 does',
       async (args) => {
         const result = await runToolContract(echoSearchFacilitiesTool, args);
@@ -332,6 +333,67 @@ describe('echoSearchFacilitiesTool', () => {
         expect(mockSearchFacilities).not.toHaveBeenCalled();
       },
     );
+
+    it.each([
+      ['Washington', ['WA'], 'state=WA', 'state "Washington" read as WA'],
+      ['washington', ['WA'], 'state=WA', 'state "washington" read as WA'],
+      [' Washington ', ['WA'], 'state=WA', 'state "Washington" read as WA'],
+      ['New  York', ['NY'], 'state=NY', 'state "New York" read as NY'],
+      ['Washington, D.C.', ['DC'], 'state=DC', 'state "Washington, D.C." read as DC'],
+      [
+        'Washington, D.C., Virginia',
+        ['DC', 'VA'],
+        'state=DC,VA',
+        'state "Washington, D.C." read as DC; state "Virginia" read as VA',
+      ],
+      [
+        'Maryland, Washington, D.C.',
+        ['MD', 'DC'],
+        'state=MD,DC',
+        'state "Maryland" read as MD; state "Washington, D.C." read as DC',
+      ],
+      [
+        'Washington, Oregon',
+        ['WA', 'OR'],
+        'state=WA,OR',
+        'state "Washington" read as WA; state "Oregon" read as OR',
+      ],
+      [['Washington', 'WA'], ['WA'], 'state=WA', 'state "Washington" read as WA'],
+      [['Washington', 'washington'], ['WA'], 'state=WA', 'state "Washington" read as WA'],
+    ])(
+      'maps full state input %j to %j and emits stateNotice on both surfaces',
+      async (state, expectedStates, effectiveQuery, stateNotice) => {
+        const result = await runToolContract(echoSearchFacilitiesTool, { state } as never);
+        expect(result.isError).toBeFalsy();
+        expect(mockSearchFacilities.mock.calls[0]![0]).toMatchObject({ states: expectedStates });
+        expect(result.structuredContent).toMatchObject({ effectiveQuery, stateNotice });
+        expect(textOf(result.content)).toContain(`> ${stateNotice}`);
+      },
+    );
+
+    it('keeps stateNotice alongside limitNotice and continuation notice without clobbering', async () => {
+      mockSearchFacilities.mockResolvedValueOnce({
+        items: [boeingFacility],
+        totalCount: 5000,
+        nextOffset: 2500,
+      });
+      const result = await runToolContract(echoSearchFacilitiesTool, {
+        state: ['Washington'],
+        limit: 5000,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: 'state=WA',
+        stateNotice: 'state "Washington" read as WA',
+        limitNotice: expect.stringContaining('cap of 2500'),
+        notice: expect.stringContaining('offset 2500'),
+        nextOffset: 2500,
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('> state "Washington" read as WA');
+      expect(text).toContain('cap of 2500');
+      expect(text).toContain('offset 2500');
+    });
   });
 
   describe('regression #73: state and ZIP lists', () => {

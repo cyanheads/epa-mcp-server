@@ -96,6 +96,7 @@ describe('superfundSearchSitesTool', () => {
       zip_code: '07631-2720',
     });
     expect(call.isError).toBeFalsy();
+    expect(call.structuredContent).not.toHaveProperty('stateNotice');
     expect(mockSearchSuperfund.mock.calls[0]![0]).toEqual({
       state: 'NJ',
       zipCode: '07631',
@@ -120,7 +121,7 @@ describe('superfundSearchSitesTool', () => {
   });
 
   it.each([
-    [{ state: 'Washington' }, '2-letter USPS code'],
+    [{ state: 'Narnia' }, '2-letter USPS code'],
     [{ state: 'W' }, '2-letter USPS code'],
     [{ zip_code: '9810' }, '5-digit ZIP code'],
     [{ zip_code: 'abcde' }, '5-digit ZIP code'],
@@ -131,6 +132,52 @@ describe('superfundSearchSitesTool', () => {
     });
     expect(textOf(call.content)).toContain(form);
     expect(mockSearchSuperfund).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Washington', 'WA', 'state "Washington" read as WA'],
+    ['washington', 'WA', 'state "washington" read as WA'],
+    [' Washington ', 'WA', 'state "Washington" read as WA'],
+    ['New  York', 'NY', 'state "New York" read as NY'],
+    ['District of Columbia', 'DC', 'state "District of Columbia" read as DC'],
+    ['Washington, D.C.', 'DC', 'state "Washington, D.C." read as DC'],
+  ])(
+    'maps full state name %j to %s and emits stateNotice on both surfaces',
+    async (state, code, stateNotice) => {
+      mockSearchSuperfund.mockResolvedValue({ items: [hanfordSite] });
+      const call = await runToolContract(superfundSearchSitesTool, { state });
+      expect(call.isError).toBeFalsy();
+      expect(mockSearchSuperfund.mock.calls[0]![0]).toMatchObject({ state: code });
+      expect(call.structuredContent).toMatchObject({
+        effectiveQuery: `state=${code}`,
+        stateNotice,
+      });
+      expect(textOf(call.content)).toContain(`> ${stateNotice}`);
+    },
+  );
+
+  it('keeps stateNotice alongside limitNotice, guidance, and service notice without clobbering', async () => {
+    mockSearchSuperfund.mockImplementation(async (_params, ctx) => {
+      ctx.enrich.notice('Punctuated filter reached read limit.');
+      return { items: [hanfordSite], nextOffset: 2500 };
+    });
+    const call = await runToolContract(superfundSearchSitesTool, {
+      state: 'Washington',
+      limit: 5000,
+    });
+    expect(call.isError).toBeFalsy();
+    expect(call.structuredContent).toMatchObject({
+      effectiveQuery: 'state=WA',
+      stateNotice: 'state "Washington" read as WA',
+      limitNotice: expect.stringContaining('cap of 2500'),
+      guidance: expect.stringContaining('offset 2500'),
+      notice: 'Punctuated filter reached read limit.',
+    });
+    const text = textOf(call.content);
+    expect(text).toContain('> state "Washington" read as WA');
+    expect(text).toContain('cap of 2500');
+    expect(text).toContain('offset 2500');
+    expect(text).toContain('Punctuated filter reached read limit.');
   });
 
   it('rejects an unknown state code as invalid_state with its recovery, before any request', async () => {

@@ -7,6 +7,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { echoSearchViolationsTool } from '@/mcp-server/tools/definitions/echo-search-violations.tool.js';
+import { textOf } from '../../../helpers.js';
 
 const mockSearchViolations = vi.fn();
 
@@ -486,7 +487,7 @@ describe('echoSearchViolationsTool', () => {
   });
 
   describe('regression #56: state and ZIP inputs', () => {
-    it.each(['Washington', 'W', 'W A'])('rejects state %s at the schema', (state) => {
+    it.each(['Narnia', 'W', 'W A'])('rejects state %s at the schema', (state) => {
       expect(echoSearchViolationsTool.input.safeParse({ state }).success).toBe(false);
     });
 
@@ -548,9 +549,10 @@ describe('echoSearchViolationsTool', () => {
       const result = await runToolContract(echoSearchViolationsTool, args as never);
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ effectiveQuery });
+      expect(result.structuredContent).not.toHaveProperty('stateNotice');
     });
 
-    it.each([{ state: 'WA OR' }, { state: 'Washington' }, { state: 'W' }, { zip_code: '9810' }])(
+    it.each([{ state: 'WA OR' }, { state: 'Narnia' }, { state: 'W' }, { zip_code: '9810' }])(
       'rejects %o before any request, as 0.8.0 does',
       async (args) => {
         const result = await runToolContract(echoSearchViolationsTool, args);
@@ -558,6 +560,70 @@ describe('echoSearchViolationsTool', () => {
         expect(mockSearchViolations).not.toHaveBeenCalled();
       },
     );
+
+    it.each([
+      ['Washington', ['WA'], 'state=WA', 'state "Washington" read as WA'],
+      ['washington', ['WA'], 'state=WA', 'state "washington" read as WA'],
+      [' Washington ', ['WA'], 'state=WA', 'state "Washington" read as WA'],
+      ['New  York', ['NY'], 'state=NY', 'state "New York" read as NY'],
+      ['Washington, D.C.', ['DC'], 'state=DC', 'state "Washington, D.C." read as DC'],
+      [
+        'Washington, D.C., Virginia',
+        ['DC', 'VA'],
+        'state=DC,VA',
+        'state "Washington, D.C." read as DC; state "Virginia" read as VA',
+      ],
+      [
+        'Maryland, Washington, D.C.',
+        ['MD', 'DC'],
+        'state=MD,DC',
+        'state "Maryland" read as MD; state "Washington, D.C." read as DC',
+      ],
+      [
+        'Washington, Oregon',
+        ['WA', 'OR'],
+        'state=WA,OR',
+        'state "Washington" read as WA; state "Oregon" read as OR',
+      ],
+      [['Washington', 'WA'], ['WA'], 'state=WA', 'state "Washington" read as WA'],
+      [['Washington', 'washington'], ['WA'], 'state=WA', 'state "Washington" read as WA'],
+    ])(
+      'maps full state input %j to %j and emits stateNotice on both surfaces',
+      async (state, expectedStates, effectiveQuery, stateNotice) => {
+        mockSearchViolations.mockResolvedValue(servicePage([waCase], 1));
+        const result = await runToolContract(echoSearchViolationsTool, { state } as never);
+        expect(result.isError).toBeFalsy();
+        expect(mockSearchViolations.mock.calls[0]![0]).toMatchObject({ states: expectedStates });
+        expect(result.structuredContent).toMatchObject({ effectiveQuery, stateNotice });
+        expect(textOf(result.content)).toContain(`> ${stateNotice}`);
+      },
+    );
+
+    it('keeps stateNotice alongside limitNotice and criminal/continuation notice without clobbering', async () => {
+      mockSearchViolations.mockResolvedValue({
+        ...servicePage([waCase], 3000),
+        nextOffset: 2000,
+        filedDateRange: { start: '2024-01-01', end: '2026-12-07' },
+      });
+      const result = await runToolContract(echoSearchViolationsTool, {
+        state: 'Washington',
+        date_filed_start: '2024-01-01',
+        limit: 5000,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        stateNotice: 'state "Washington" read as WA',
+        limitNotice: expect.stringContaining('cap of 2000'),
+        notice: expect.stringContaining('Criminal cases are excluded'),
+        nextOffset: 2000,
+      });
+      expect((result.structuredContent as { notice?: string }).notice).toContain('offset 2000');
+      const text = textOf(result.content);
+      expect(text).toContain('> state "Washington" read as WA');
+      expect(text).toContain('cap of 2000');
+      expect(text).toContain('Criminal cases are excluded');
+      expect(text).toContain('offset 2000');
+    });
   });
 
   describe('regression #73: state and ZIP lists', () => {

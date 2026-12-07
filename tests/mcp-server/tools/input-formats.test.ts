@@ -19,6 +19,7 @@ import {
   optionalDateSchema,
   optionalStateSchema,
   optionalZipSchema,
+  resolveStateName,
   STATE_CODES,
   stateListSchema,
   stateSchema,
@@ -52,7 +53,7 @@ describe('STATE_CODES', () => {
 
 describe('state', () => {
   const accepted = ['WA', 'wa', 'tX', ' WA ', '\tWA\n', '09', 'NN', 'ZZ'];
-  const rejected = ['Washington', 'W', 'WAS', 'W A', 'W.', '9'];
+  const rejected = ['Narnia', 'W', 'WAS', 'W A', 'W.', '9', 'Region 1', 'EPA Region 10'];
 
   it('accepts the 2-character form padded or in any case, and rejects other forms', () => {
     for (const value of accepted) expect(accepts(stateSchema('s'), value)).toBe(true);
@@ -64,12 +65,12 @@ describe('state', () => {
     for (const value of ['', '   ']) expect(accepts(optionalStateSchema('s'), value)).toBe(true);
     expect(accepts(optionalStateSchema('s'), undefined as unknown as string)).toBe(true);
     for (const value of rejected) expect(accepts(optionalStateSchema('s'), value)).toBe(false);
-    expect(normalizeState('')).toBeUndefined();
-    expect(normalizeState('  ')).toBeUndefined();
-    expect(normalizeState(undefined)).toBeUndefined();
+    expect(normalizeState('')).toEqual({});
+    expect(normalizeState('  ')).toEqual({});
+    expect(normalizeState(undefined)).toEqual({});
   });
 
-  it('advertises a pattern that accepts every form the schema accepts', () => {
+  it('advertises a pattern that accepts every 2-character form and stays code-only', () => {
     const required = advertisedPattern(stateSchema('s'));
     const optional = advertisedPattern(optionalStateSchema('s'));
     for (const value of accepted) {
@@ -77,23 +78,24 @@ describe('state', () => {
       expect(optional.test(value)).toBe(true);
     }
     expect(optional.test('')).toBe(true);
-    for (const value of rejected) {
+    for (const value of [...rejected, 'Washington']) {
       expect(required.test(value)).toBe(false);
       expect(optional.test(value)).toBe(false);
     }
   });
 
-  it('normalizes to the trimmed uppercase code', () => {
-    expect(normalizeState(' wa ')).toBe('WA');
-    expect(normalizeState('09')).toBe('09');
-    expect(normalizeState('nn')).toBe('NN');
+  it('normalizes 2-character codes to trimmed uppercase with no notice', () => {
+    expect(normalizeState(' wa ')).toEqual({ state: 'WA' });
+    expect(normalizeState('09')).toEqual({ state: '09' });
+    expect(normalizeState('nn')).toEqual({ state: 'NN' });
   });
 
   it('normalizes a code outside the set without the membership check for the ECHO searches', () => {
-    expect(normalizeStateList([' dm '])).toEqual(['DM']);
-    expect(normalizeStateList(['wa'])).toEqual(['WA']);
-    expect(normalizeStateList([])).toBeUndefined();
-    expect(normalizeStateList(undefined)).toBeUndefined();
+    expect(normalizeStateList([' dm '])).toEqual({ states: ['DM'] });
+    expect(normalizeStateList(['mx'])).toEqual({ states: ['MX'] });
+    expect(normalizeStateList(['wa'])).toEqual({ states: ['WA'] });
+    expect(normalizeStateList([])).toEqual({});
+    expect(normalizeStateList(undefined)).toEqual({});
   });
 
   it('rejects a well-formed code outside the set with the invalid_state reason', () => {
@@ -110,11 +112,135 @@ describe('state', () => {
     expect(error.message).toContain('"ZZ"');
   });
 
+  it('rejects an unknown full name at the schema with STATE_FORM', () => {
+    for (const schema of [stateSchema('s'), optionalStateSchema('s')]) {
+      const issues = schema.safeParse('Narnia').error?.issues ?? [];
+      expect(issues).toHaveLength(1);
+      expect(issues[0]?.message).toContain('Expected a 2-letter USPS code');
+    }
+  });
+
   it('declares a contract entry whose recovery names the code form', () => {
     expect(invalidStateError.reason).toBe('invalid_state');
     expect(invalidStateError.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(invalidStateError.recovery).toContain('2-letter');
     expect(invalidStateError.recovery).toContain('01–10');
+  });
+
+  it('maps every non-region STATE_CODES entry from its official name and listed variants', () => {
+    const officialNames: ReadonlyArray<[string, string]> = [
+      ['Alabama', 'AL'],
+      ['Alaska', 'AK'],
+      ['Arizona', 'AZ'],
+      ['Arkansas', 'AR'],
+      ['California', 'CA'],
+      ['Colorado', 'CO'],
+      ['Connecticut', 'CT'],
+      ['Delaware', 'DE'],
+      ['Florida', 'FL'],
+      ['Georgia', 'GA'],
+      ['Hawaii', 'HI'],
+      ['Idaho', 'ID'],
+      ['Illinois', 'IL'],
+      ['Indiana', 'IN'],
+      ['Iowa', 'IA'],
+      ['Kansas', 'KS'],
+      ['Kentucky', 'KY'],
+      ['Louisiana', 'LA'],
+      ['Maine', 'ME'],
+      ['Maryland', 'MD'],
+      ['Massachusetts', 'MA'],
+      ['Michigan', 'MI'],
+      ['Minnesota', 'MN'],
+      ['Mississippi', 'MS'],
+      ['Missouri', 'MO'],
+      ['Montana', 'MT'],
+      ['Nebraska', 'NE'],
+      ['Nevada', 'NV'],
+      ['New Hampshire', 'NH'],
+      ['New Jersey', 'NJ'],
+      ['New Mexico', 'NM'],
+      ['New York', 'NY'],
+      ['North Carolina', 'NC'],
+      ['North Dakota', 'ND'],
+      ['Ohio', 'OH'],
+      ['Oklahoma', 'OK'],
+      ['Oregon', 'OR'],
+      ['Pennsylvania', 'PA'],
+      ['Rhode Island', 'RI'],
+      ['South Carolina', 'SC'],
+      ['South Dakota', 'SD'],
+      ['Tennessee', 'TN'],
+      ['Texas', 'TX'],
+      ['Utah', 'UT'],
+      ['Vermont', 'VT'],
+      ['Virginia', 'VA'],
+      ['Washington', 'WA'],
+      ['West Virginia', 'WV'],
+      ['Wisconsin', 'WI'],
+      ['Wyoming', 'WY'],
+      ['District of Columbia', 'DC'],
+      ['Puerto Rico', 'PR'],
+      ['Virgin Islands', 'VI'],
+      ['Guam', 'GU'],
+      ['American Samoa', 'AS'],
+      ['Northern Mariana Islands', 'MP'],
+      ['Micronesia', 'FM'],
+      ['Marshall Islands', 'MH'],
+      ['Palau', 'PW'],
+      ['U.S. Minor Outlying Islands', 'UM'],
+      ['Navajo Nation', 'NN'],
+    ];
+    const nonRegionCodes = [...STATE_CODES].filter((code) => !/^\d{2}$/.test(code));
+    expect(officialNames.map(([, code]) => code).sort()).toEqual(nonRegionCodes.sort());
+
+    const variants: ReadonlyArray<[string, string]> = [
+      ['Washington DC', 'DC'],
+      ['Washington, DC', 'DC'],
+      ['Washington,DC', 'DC'],
+      ['Washington D.C.', 'DC'],
+      ['Washington, D.C.', 'DC'],
+      ['Washington,D.C.', 'DC'],
+      ['U.S. Virgin Islands', 'VI'],
+      ['US Virgin Islands', 'VI'],
+      ['United States Virgin Islands', 'VI'],
+      ['Federated States of Micronesia', 'FM'],
+      ['US Minor Outlying Islands', 'UM'],
+      ['United States Minor Outlying Islands', 'UM'],
+    ];
+
+    for (const [name, code] of [...officialNames, ...variants]) {
+      expect(resolveStateName(name), name).toBe(code);
+      expect(resolveStateName(name.toLowerCase()), name.toLowerCase()).toBe(code);
+      expect(accepts(stateSchema('s'), name), name).toBe(true);
+      expect(accepts(optionalStateSchema('s'), name), name).toBe(true);
+      expect(normalizeState(name), name).toEqual({
+        state: code,
+        notice: `state "${name}" read as ${code}`,
+      });
+    }
+  });
+
+  it('trims surrounding whitespace and collapses internal runs before lookup', () => {
+    expect(normalizeState('washington')).toEqual({
+      state: 'WA',
+      notice: 'state "washington" read as WA',
+    });
+    expect(normalizeState(' Washington ')).toEqual({
+      state: 'WA',
+      notice: 'state "Washington" read as WA',
+    });
+    expect(normalizeState('New  York')).toEqual({
+      state: 'NY',
+      notice: 'state "New York" read as NY',
+    });
+    expect(normalizeState('\tNorth\n  Carolina\t')).toEqual({
+      state: 'NC',
+      notice: 'state "North Carolina" read as NC',
+    });
+    expect(resolveStateName('')).toBeUndefined();
+    expect(resolveStateName('   ')).toBeUndefined();
+    expect(resolveStateName('09')).toBeUndefined();
   });
 });
 
@@ -194,20 +320,14 @@ describe('regression #73: ECHO state and ZIP lists', () => {
     expect(parsed(zips, value)).toBeUndefined();
   });
 
-  it.each([
-    'WA OR',
-    'Washington',
-    'W',
-    'WA;OR',
-    '[WA',
-    '["WA OR"]',
-    ['WA,OR'],
-    ['WA', 'Washington'],
-  ])('rejects state %j, naming the code form', (value) => {
-    const issues = states.safeParse(value).error?.issues ?? [];
-    expect(issues.length).toBeGreaterThan(0);
-    expect(issues[0]?.message).toContain('2-letter USPS code');
-  });
+  it.each(['WA OR', 'Narnia', 'W', 'WA;OR', '[WA', '["WA OR"]', ['WA,OR'], ['WA', 'Narnia']])(
+    'rejects state %j, naming the code form',
+    (value) => {
+      const issues = states.safeParse(value).error?.issues ?? [];
+      expect(issues.length).toBeGreaterThan(0);
+      expect(issues[0]?.message).toContain('2-letter USPS code');
+    },
+  );
 
   it('takes 100 state codes and rejects a 101st, naming the bound', () => {
     expect(parsed(states, codes(100))).toHaveLength(100);
@@ -251,7 +371,7 @@ describe('regression #73: ECHO state and ZIP lists', () => {
   });
 
   it('rejects an over-long list of bad codes by its length and the first 101, not every element', () => {
-    const issues = states.safeParse(Array(50_000).fill('Washington')).error?.issues ?? [];
+    const issues = states.safeParse(Array(50_000).fill('Narnia')).error?.issues ?? [];
     expect(issues.length).toBeLessThanOrEqual(102);
     expect(issues.map((issue) => issue.message)).toContain(
       'Pass at most 100 state codes; split a longer list across calls.',
@@ -279,8 +399,57 @@ describe('regression #73: ECHO state and ZIP lists', () => {
   });
 
   it('normalizes each state to its trimmed uppercase code, once, in first-seen order', () => {
-    expect(normalizeStateList(['wa', ' OR ', 'WA'])).toEqual(['WA', 'OR']);
-    expect(normalizeStateList(parsed(states, 'or, wa, OR') as string[])).toEqual(['OR', 'WA']);
+    expect(normalizeStateList(['wa', ' OR ', 'WA'])).toEqual({ states: ['WA', 'OR'] });
+    expect(normalizeStateList(parsed(states, 'or, wa, OR') as string[])).toEqual({
+      states: ['OR', 'WA'],
+    });
+  });
+
+  it.each([
+    ['Washington, D.C.', ['DC'], 'state "Washington, D.C." read as DC'],
+    ['Washington, DC', ['DC'], 'state "Washington, DC" read as DC'],
+    ['Washington DC', ['DC'], 'state "Washington DC" read as DC'],
+    ['Washington D.C.', ['DC'], 'state "Washington D.C." read as DC'],
+    ['District of Columbia', ['DC'], 'state "District of Columbia" read as DC'],
+    [
+      'Washington, D.C., Virginia',
+      ['DC', 'VA'],
+      'state "Washington, D.C." read as DC; state "Virginia" read as VA',
+    ],
+    [
+      'Maryland, Washington, D.C.',
+      ['MD', 'DC'],
+      'state "Maryland" read as MD; state "Washington, D.C." read as DC',
+    ],
+    [
+      'Washington, Oregon',
+      ['WA', 'OR'],
+      'state "Washington" read as WA; state "Oregon" read as OR',
+    ],
+    [['Washington', 'WA'], ['WA'], 'state "Washington" read as WA'],
+    [['Washington', 'washington'], ['WA'], 'state "Washington" read as WA'],
+    [['Washington', 'DC'], ['WA', 'DC'], 'state "Washington" read as WA'],
+    [
+      '["Washington, D.C.", "Virginia"]',
+      ['DC', 'VA'],
+      'state "Washington, D.C." read as DC; state "Virginia" read as VA',
+    ],
+  ])('normalizes full-name list %j to %j with notice %j', (raw, expectedStates, expectedNotice) => {
+    const list = parsed(states, raw) as string[];
+    expect(normalizeStateList(list)).toEqual({
+      states: expectedStates,
+      notice: expectedNotice,
+    });
+  });
+
+  it('merges comma-bearing DC before the 100-item bound', () => {
+    const list100 = [...codes(99), 'Washington, D.C.'].join(',');
+    expect(parsed(states, list100)).toHaveLength(100);
+    const list101 = [...codes(100), 'Washington, D.C.'].join(',');
+    const issues = states.safeParse(list101).error?.issues ?? [];
+    expect(issues.map((issue) => issue.message)).toEqual([
+      'Pass at most 100 state codes; split a longer list across calls.',
+    ]);
   });
 
   it('normalizes each ZIP to its first five digits, once, in first-seen order', () => {
@@ -484,6 +653,16 @@ describe('pattern cost', () => {
     },
     0,
   );
+
+  it('resolves a long state name in time linear in its length', () => {
+    expectLinearCpu((value) => resolveStateName(value));
+  }, 0);
+
+  it('merges comma-bearing DC segments in time linear in input length', () => {
+    const schema = stateListSchema('s');
+    expectLinearCpu((value) => schema.safeParse(`${value},Washington,D.C.`));
+    expectLinearCpu((value) => schema.safeParse(`Washington,D.C.,${value}`));
+  }, 0);
 
   it('normalizes a long list element in time linear in its length', () => {
     expectLinearCpu((value) => normalizeStateList([value, value]));

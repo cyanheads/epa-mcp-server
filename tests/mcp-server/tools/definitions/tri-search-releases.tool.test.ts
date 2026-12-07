@@ -66,22 +66,68 @@ describe('triSearchReleasesTool', () => {
     expect(call.isError).toBeFalsy();
     expect(mockSearchTriReleases.mock.calls[0]![0]).toMatchObject({ state: 'WA' });
     expect(call.structuredContent).toMatchObject({ state: 'WA' });
+    expect(call.structuredContent).not.toHaveProperty('stateNotice');
     const text = textOf(call.content);
     expect(text).toContain('## TRI Releases — WA');
   });
 
-  it.each(['Washington', 'W'])(
-    'rejects state %j at the schema, before any request',
-    async (state) => {
+  it.each(['Narnia', 'W'])('rejects state %j at the schema, before any request', async (state) => {
+    const call = await runToolContract(triSearchReleasesTool, { state });
+    expect(call.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    const text = textOf(call.content);
+    expect(text).toContain('2-letter USPS code');
+    expect(mockSearchTriReleases).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Washington', 'WA', 'state "Washington" read as WA'],
+    ['washington', 'WA', 'state "washington" read as WA'],
+    [' Washington ', 'WA', 'state "Washington" read as WA'],
+    ['New  York', 'NY', 'state "New York" read as NY'],
+    ['Washington, D.C.', 'DC', 'state "Washington, D.C." read as DC'],
+  ])(
+    'maps full state name %j to %s and emits stateNotice on both surfaces',
+    async (state, code, stateNotice) => {
+      mockSearchTriReleases.mockResolvedValue({ items: [waRelease] });
       const call = await runToolContract(triSearchReleasesTool, { state });
+      expect(call.isError).toBeFalsy();
+      expect(mockSearchTriReleases.mock.calls[0]![0]).toMatchObject({ state: code });
       expect(call.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.InvalidParams },
+        state: code,
+        effectiveQuery: `state=${code}; year=all, newest first`,
+        stateNotice,
       });
       const text = textOf(call.content);
-      expect(text).toContain('2-letter USPS code');
-      expect(mockSearchTriReleases).not.toHaveBeenCalled();
+      expect(text).toContain(`## TRI Releases — ${code}`);
+      expect(text).toContain(`> ${stateNotice}`);
     },
   );
+
+  it('keeps stateNotice alongside limitNotice, guidance, and service notice without clobbering', async () => {
+    mockSearchTriReleases.mockImplementation(async (_params, ctx) => {
+      ctx.enrich.notice('Punctuated filter reached read limit.');
+      return { items: [waRelease], nextOffset: 699 };
+    });
+    const call = await runToolContract(triSearchReleasesTool, {
+      state: 'Washington',
+      limit: 5000,
+    });
+    expect(call.isError).toBeFalsy();
+    expect(call.structuredContent).toMatchObject({
+      state: 'WA',
+      stateNotice: 'state "Washington" read as WA',
+      limitNotice: expect.stringContaining('cap of 699'),
+      guidance: expect.stringContaining('offset 699'),
+      notice: 'Punctuated filter reached read limit.',
+    });
+    const text = textOf(call.content);
+    expect(text).toContain('> state "Washington" read as WA');
+    expect(text).toContain('cap of 699');
+    expect(text).toContain('offset 699');
+    expect(text).toContain('Punctuated filter reached read limit.');
+  });
 
   it('rejects an unknown state code as invalid_state with its recovery, before any request', async () => {
     expectInvalidState(await runToolContract(triSearchReleasesTool, { state: 'zz' }));

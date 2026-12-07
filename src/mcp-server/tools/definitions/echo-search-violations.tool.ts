@@ -20,6 +20,8 @@ import {
   normalizeStateList,
   normalizeZipList,
   stateListSchema,
+  stateNoticeEnrichment,
+  stateNoticeTrailer,
   zipListSchema,
 } from '@/mcp-server/tools/input-formats.js';
 import {
@@ -158,6 +160,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
   enrichment: {
     ...effectiveQueryEnrichment,
     ...pagingEnrichment,
+    ...stateNoticeEnrichment,
     notice: z
       .string()
       .optional()
@@ -167,6 +170,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
   },
   enrichmentTrailer: {
     ...pagingTrailer,
+    ...stateNoticeTrailer,
     notice: { render: formatNotice },
   },
 
@@ -200,7 +204,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
 
   async handler(input, ctx) {
     // A blank optional value reads as omitted.
-    const states = normalizeStateList(input.state);
+    const { states, notice: stateNotice } = normalizeStateList(input.state);
     const zipCodes = normalizeZipList(input.zip_code);
     if (!states && !zipCodes) {
       throw ctx.fail(
@@ -237,6 +241,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
       tool: 'epa_echo_search_violations',
     });
     if (limitNotice) ctx.enrich({ limitNotice });
+    if (stateNotice) ctx.enrich({ stateNotice });
 
     ctx.log.info('epa_echo_search_violations', {
       states,

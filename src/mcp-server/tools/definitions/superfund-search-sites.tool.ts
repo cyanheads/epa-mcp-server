@@ -27,6 +27,8 @@ import {
   normalizeZip,
   optionalStateSchema,
   optionalZipSchema,
+  stateNoticeEnrichment,
+  stateNoticeTrailer,
 } from '@/mcp-server/tools/input-formats.js';
 import {
   clampLimit,
@@ -119,6 +121,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
   enrichment: {
     ...effectiveQueryEnrichment,
     ...pagingEnrichment,
+    ...stateNoticeEnrichment,
     guidance: z
       .string()
       .optional()
@@ -132,6 +135,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
   },
   enrichmentTrailer: {
     ...pagingTrailer,
+    ...stateNoticeTrailer,
     guidance: { render: formatNotice },
     notice: { render: formatNotice },
   },
@@ -176,7 +180,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
   ],
 
   async handler(input, ctx) {
-    const state = normalizeState(input.state);
+    const { state, notice: stateNotice } = normalizeState(input.state);
     const city = input.city?.trim();
     const name = input.name?.trim();
     const zipCode = normalizeZip(input.zip_code);
@@ -211,6 +215,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
       tool: 'epa_superfund_search_sites',
     });
     if (limitNotice) ctx.enrich({ limitNotice });
+    if (stateNotice) ctx.enrich({ stateNotice });
     ctx.log.info('epa_superfund_search_sites', {
       state,
       name,

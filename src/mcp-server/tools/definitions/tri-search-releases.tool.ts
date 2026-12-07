@@ -19,6 +19,8 @@ import {
   invalidStateError,
   normalizeChemicalId,
   normalizeState,
+  stateNoticeEnrichment,
+  stateNoticeTrailer,
   stateSchema,
 } from '@/mcp-server/tools/input-formats.js';
 import {
@@ -118,6 +120,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
   enrichment: {
     ...effectiveQueryEnrichment,
     ...pagingEnrichment,
+    ...stateNoticeEnrichment,
     truncated: z
       .boolean()
       .optional()
@@ -137,6 +140,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
   },
   enrichmentTrailer: {
     ...pagingTrailer,
+    ...stateNoticeTrailer,
     guidance: { render: formatNotice },
     notice: { render: formatNotice },
   },
@@ -161,11 +165,12 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
   ],
 
   async handler(input, ctx) {
-    const state = normalizeState(input.state);
+    const { state, notice: stateNotice } = normalizeState(input.state);
     const { limit, notice: limitNotice } = clampLimit(input.limit, SEARCH_CAP, {
       tool: 'epa_tri_search_releases',
     });
     if (limitNotice) ctx.enrich({ limitNotice });
+    if (stateNotice) ctx.enrich({ stateNotice });
     ctx.log.info('epa_tri_search_releases', {
       state,
       year: input.year,
