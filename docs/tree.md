@@ -1,6 +1,6 @@
 # epa-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 07:05:32
+Generated on: 2026-12-07 15:36:23
 
 ```text
 epa-mcp-server/
@@ -203,8 +203,7 @@ epa-mcp-server/
 │   │   ├── county-name.ts
 │   │   ├── great-circle.ts
 │   │   └── page.ts
-│   ├── index.ts
-│   └── load-env.ts
+│   └── index.ts
 ├── tests/
 │   ├── config/
 │   │   └── server-config.test.ts
