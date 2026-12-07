@@ -16,6 +16,7 @@ import { initEchoService } from '@/services/echo/echo-service.js';
 import { initEjscreenService } from '@/services/ejscreen/ejscreen-service.js';
 
 vi.mock('@/config/server-config.js', () => ({
+  clampLimitsEnabled: () => true,
   getServerConfig: () => ({
     echoBaseUrl: 'https://example.com/private-echo',
     dmapBaseUrl: 'https://example.com/private-dmap',

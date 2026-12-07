@@ -7,7 +7,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { createCounter, logger } from '@cyanheads/mcp-ts-core/utils';
-import { getServerConfig } from '@/config/server-config.js';
+import { clampLimitsEnabled } from '@/config/server-config.js';
 import { formatNotice } from '@/mcp-server/tools/format-notice.js';
 
 const clampCounter = createCounter(
@@ -34,8 +34,8 @@ interface LimitOptions {
 /**
  * A `limit`-style input with no schema maximum: resolve the value a call applies with
  * {@link clampLimit}. With `EPA_CLAMP_LIMITS=false` the cap becomes a strict maximum instead.
- * Reads the server config when the schema is built, so `.env` must load before tool modules
- * evaluate (`src/load-env.ts`).
+ * Reads `EPA_CLAMP_LIMITS` through {@link clampLimitsEnabled} when the schema is built, which
+ * preloads `.env` under Node and defers validation errors to `createApp()`'s `setup()`.
  */
 export const limitSchema = ({
   cap,
@@ -46,7 +46,7 @@ export const limitSchema = ({
 }: LimitOptions) => {
   const capText = cap.toLocaleString('en-US');
   const paging = `Page past it with ${offsetParam} and ${nextOffsetField}.`;
-  if (!getServerConfig().clampLimits) {
+  if (!clampLimitsEnabled()) {
     return z
       .number()
       .int()

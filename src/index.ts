@@ -4,10 +4,8 @@
  * @module index
  */
 
-// First import: loads .env before the tool modules below build their schemas.
-import './load-env.js';
 import { createApp } from '@cyanheads/mcp-ts-core';
-import { getServerConfig } from './config/server-config.js';
+import { airNowKeyConfigured, getServerConfig } from './config/server-config.js';
 import { allResourceDefinitions } from './mcp-server/resources/definitions/index.js';
 import { allToolDefinitions, coreToolDefinitions } from './mcp-server/tools/definitions/index.js';
 import { initAirNowService } from './services/airnow/airnow-service.js';
@@ -17,8 +15,8 @@ import { initEjscreenService } from './services/ejscreen/ejscreen-service.js';
 
 // AirNow is the only key-gated service. When AIRNOW_API_KEY is absent the server
 // starts without epa_airnow_get_conditions, leaving the 10 keyless tools available.
-// Framework config validation stays inside createApp().
-const airNowEnabled = getServerConfig().airNowApiKey !== undefined;
+// Full server and framework config validation stays inside createApp().
+const airNowEnabled = airNowKeyConfigured();
 
 /** Server instructions, omitting AirNow guidance when the air quality tool is disabled. */
 function buildInstructions(): string {
@@ -29,12 +27,14 @@ await createApp({
   name: 'epa-mcp-server',
   title: 'epa-mcp-server',
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [...(airNowEnabled ? allToolDefinitions : coreToolDefinitions)],
   resources: [...allResourceDefinitions],
   skills: 'skills',
   prompts: [],
   instructions: buildInstructions(),
   setup(core) {
+    getServerConfig();
     initEchoService(core.config, core.storage);
     initDmapService(core.config, core.storage);
     initEjscreenService(core.config, core.storage);

@@ -25,6 +25,42 @@ afterAll(async () => {
   await rm(bundleDir, { recursive: true, force: true });
 });
 
+/** Creates an isolated working directory with the bundled entry point and a scrubbed environment. */
+async function prepareStartupScratch(
+  prefix: string,
+): Promise<{ scratch: string; env: NodeJS.ProcessEnv }> {
+  const scratch = await mkdtemp(join(tmpdir(), prefix));
+  try {
+    await symlink(resolve('node_modules'), join(scratch, 'node_modules'));
+    await symlink(resolve('skills'), join(scratch, 'skills'));
+    await copyFile(resolve('package.json'), join(scratch, 'package.json'));
+    await copyFile(bundle(), join(scratch, 'index.mjs'));
+  } catch (error) {
+    await rm(scratch, { recursive: true, force: true });
+    throw error;
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    MCP_TRANSPORT_TYPE: 'stdio',
+    MCP_AUTH_MODE: 'none',
+    OTEL_ENABLED: 'false',
+    MCP_LOG_LEVEL: 'info',
+    LOGS_DIR: join(scratch, 'logs'),
+  };
+  for (const key of [
+    'AIRNOW_API_KEY',
+    'EPA_CLAMP_LIMITS',
+    'EPA_ECHO_BASE_URL',
+    'EPA_DMAP_BASE_URL',
+    'EPA_AIRNOW_BASE_URL',
+    'EJSCREEN_API_BASE_URL',
+    'DEBUG',
+  ]) {
+    delete env[key];
+  }
+  return { scratch, env };
+}
+
 it.each([
   { port: undefined, envFile: 'file' },
   { port: '1.5', envFile: 'file' },
@@ -32,28 +68,14 @@ it.each([
 ] as const)(
   'loads .env and preserves framework config startup errors under Node, port=$port, .env=$envFile',
   async ({ port, envFile }) => {
-    const scratch = await mkdtemp(join(tmpdir(), 'epa-startup-env-'));
+    const { scratch, env } = await prepareStartupScratch('epa-startup-env-');
     try {
-      await symlink(resolve('node_modules'), join(scratch, 'node_modules'));
-      await symlink(resolve('skills'), join(scratch, 'skills'));
-      await copyFile(resolve('package.json'), join(scratch, 'package.json'));
       if (envFile === 'directory') await mkdir(join(scratch, '.env'));
       else
         await writeFile(
           join(scratch, '.env'),
           'AIRNOW_API_KEY=startup-test-placeholder\nEPA_CLAMP_LIMITS=false\n',
         );
-      await copyFile(bundle(), join(scratch, 'index.mjs'));
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        MCP_TRANSPORT_TYPE: 'stdio',
-        MCP_AUTH_MODE: 'none',
-        OTEL_ENABLED: 'false',
-        MCP_LOG_LEVEL: 'info',
-        LOGS_DIR: join(scratch, 'logs'),
-      };
-      delete env.AIRNOW_API_KEY;
-      delete env.EPA_CLAMP_LIMITS;
       if (port !== undefined) env.MCP_HTTP_PORT = port;
       const child = spawn('node', [join(scratch, 'index.mjs')], {
         cwd: scratch,
@@ -125,6 +147,56 @@ it.each([
           await exited;
         }
       }
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
+
+const invalidStartupCases = (
+  [
+    { variable: 'EPA_CLAMP_LIMITS', value: 'nope', reason: 'expected one of' },
+    { variable: 'EPA_ECHO_BASE_URL', value: 'notaurl', reason: 'Invalid URL' },
+  ] as const
+).flatMap((spec) =>
+  (['env', 'dotenv'] as const).flatMap((source) =>
+    (['node', 'bun'] as const).map((runtime) => ({ runtime, source, ...spec })),
+  ),
+);
+
+it.each(invalidStartupCases)(
+  'prints the startup config banner without a stack for invalid $variable via $source under $runtime',
+  async ({ runtime, source, variable, value, reason }) => {
+    const { scratch, env } = await prepareStartupScratch('epa-startup-invalid-');
+    try {
+      if (source === 'dotenv') {
+        await writeFile(join(scratch, '.env'), `${variable}=${value}\n`);
+      } else {
+        env[variable] = value;
+      }
+
+      const child = spawn(runtime, [join(scratch, 'index.mjs')], {
+        cwd: scratch,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        signal: AbortSignal.timeout(5000),
+      });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      const code = await new Promise<number | null>((resolveExit, reject) => {
+        child.on('error', reject);
+        child.on('exit', resolveExit);
+      });
+
+      expect(code).toBe(1);
+      expect(stderr).toContain('Configuration error — server failed to start');
+      expect(stderr).toContain(variable);
+      expect(stderr).toContain(reason);
+      expect(stderr).not.toContain('at parseEnvConfig');
+      expect(stderr).not.toContain('at getServerConfig');
+      expect(stderr).not.toContain('at limitSchema');
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

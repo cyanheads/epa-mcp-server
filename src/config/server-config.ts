@@ -42,18 +42,50 @@ const ServerConfigSchema = z.object({
     ),
 });
 
+const SERVER_ENV_MAP = {
+  airNowApiKey: 'AIRNOW_API_KEY',
+  echoBaseUrl: 'EPA_ECHO_BASE_URL',
+  dmapBaseUrl: 'EPA_DMAP_BASE_URL',
+  airNowBaseUrl: 'EPA_AIRNOW_BASE_URL',
+  ejscreenBaseUrl: 'EJSCREEN_API_BASE_URL',
+  clampLimits: 'EPA_CLAMP_LIMITS',
+} as const;
+
+const ClampLimitsGateSchema = z.object({
+  clampLimits: ServerConfigSchema.shape.clampLimits.catch(true),
+});
+
+const AirNowKeyGateSchema = z.object({
+  airNowApiKey: ServerConfigSchema.shape.airNowApiKey.catch(undefined),
+});
+
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 
 let _config: ServerConfig | undefined;
 
 export function getServerConfig(): ServerConfig {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
-    airNowApiKey: 'AIRNOW_API_KEY',
-    echoBaseUrl: 'EPA_ECHO_BASE_URL',
-    dmapBaseUrl: 'EPA_DMAP_BASE_URL',
-    airNowBaseUrl: 'EPA_AIRNOW_BASE_URL',
-    ejscreenBaseUrl: 'EJSCREEN_API_BASE_URL',
-    clampLimits: 'EPA_CLAMP_LIMITS',
-  });
+  _config ??= parseEnvConfig(ServerConfigSchema, SERVER_ENV_MAP);
   return _config;
+}
+
+/**
+ * Import-time gate for count-input schemas (`limitSchema`). Falls back to `true` on an invalid
+ * value so module evaluation does not throw before `createApp()`'s startup error boundary;
+ * `getServerConfig()` in `setup()` rejects invalid values through the configuration banner.
+ */
+export function clampLimitsEnabled(): boolean {
+  return parseEnvConfig(ClampLimitsGateSchema, { clampLimits: SERVER_ENV_MAP.clampLimits })
+    .clampLimits;
+}
+
+/**
+ * Import-time gate for AirNow tool registration in `src/index.ts`. Falls back to `false` on an
+ * invalid value so module evaluation does not throw before `createApp()`'s startup error boundary;
+ * `getServerConfig()` in `setup()` validates the full server config.
+ */
+export function airNowKeyConfigured(): boolean {
+  return (
+    parseEnvConfig(AirNowKeyGateSchema, { airNowApiKey: SERVER_ENV_MAP.airNowApiKey })
+      .airNowApiKey !== undefined
+  );
 }
