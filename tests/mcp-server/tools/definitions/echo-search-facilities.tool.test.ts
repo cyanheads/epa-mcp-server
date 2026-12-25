@@ -886,14 +886,23 @@ describe('echoSearchFacilitiesTool', () => {
     });
 
     it('validates long facility_name, city, and county inputs in time linear in their length', async () => {
-      // Handler-level scan must stay linear on worst-case whitespace, punctuation, and stoplist runs.
+      // Schema + handler-level scans must stay linear on worst-case whitespace, punctuation, and stoplist runs.
       const ctx = mockContext();
-      const callSync = (field: 'facility_name' | 'city' | 'county', value: string) =>
-        echoSearchFacilitiesTool.handler(
-          echoSearchFacilitiesTool.input.parse({ state: 'MN', [field]: value }),
-          ctx,
-        );
-      // Confirm no backtracking on schema + handler for standard linear shapes.
+      const rejectHandler = async (
+        field: 'facility_name' | 'city' | 'county',
+        value: string,
+      ): Promise<unknown> => {
+        try {
+          await echoSearchFacilitiesTool.handler(
+            echoSearchFacilitiesTool.input.parse({ state: 'MN', [field]: value }),
+            ctx,
+          );
+        } catch (error) {
+          return error;
+        }
+        throw new Error(`Expected ${field} to be rejected`);
+      };
+
       expectLinearCpu((value) => {
         const parsed = echoSearchFacilitiesTool.input.safeParse({
           state: 'MN',
@@ -901,22 +910,69 @@ describe('echoSearchFacilitiesTool', () => {
         });
         return parsed.success;
       });
-      // Confirm repeated stoplist words stay linear as well.
-      const stoplistTimes: number[] = [];
-      for (let size = 5_000; size <= 320_000; size *= 2) {
-        const input = 'inc '.repeat(size / 4);
+
+      const cpuMicrosPerCall = async (
+        field: 'facility_name' | 'city' | 'county',
+        value: string,
+        calls: number,
+      ): Promise<number> => {
         const start = process.threadCpuUsage();
-        try {
-          await callSync('facility_name', input);
-        } catch {
-          // Expected ignored_facility_name rejection.
+        for (let i = 0; i < calls; i++) {
+          await rejectHandler(field, value);
         }
         const used = process.threadCpuUsage(start);
-        const micros = used.user + used.system;
-        expect(micros, `stoplist ${size}`).toBeLessThan(1_000 + size / 10);
-        stoplistTimes.push(micros);
+        return (used.user + used.system) / calls;
+      };
+
+      const cases: ReadonlyArray<{
+        label: string;
+        field: 'facility_name' | 'city' | 'county';
+        build: (size: number) => string;
+        reason: string;
+      }> = [
+        {
+          label: 'facility_name stoplist',
+          field: 'facility_name',
+          build: (size) => 'inc '.repeat(size / 4),
+          reason: 'ignored_facility_name',
+        },
+        {
+          label: 'city punctuation',
+          field: 'city',
+          build: (size) => '--- '.repeat(size / 4),
+          reason: 'unmatchable_filter',
+        },
+        {
+          label: 'county punctuation + suffix',
+          field: 'county',
+          build: (size) => `${'--- '.repeat(size / 4 - 2)} County`,
+          reason: 'unmatchable_filter',
+        },
+      ];
+
+      for (const { label, field, build, reason } of cases) {
+        const err = await rejectHandler(field, build(5_000));
+        expect(err, `${label} rejection`).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason },
+        });
+        const perCall: number[] = [];
+        for (let size = 5_000; size <= 320_000; size *= 2) {
+          const value = build(size);
+          expect(await cpuMicrosPerCall(field, value, 1), `${label}, ${size} chars`).toBeLessThan(
+            1_000 + size / 10,
+          );
+          const calls = Math.ceil(640_000 / size);
+          const trials = [
+            await cpuMicrosPerCall(field, value, calls),
+            await cpuMicrosPerCall(field, value, calls),
+            await cpuMicrosPerCall(field, value, calls),
+          ];
+          perCall.push(Math.min(...trials));
+        }
+        const ratio = perCall.at(-1)! / perCall[0]!;
+        expect(ratio, `${label}: 64× input took ${ratio.toFixed(1)}× CPU time`).toBeLessThan(256);
       }
-      expect(stoplistTimes.at(-1)! / Math.max(stoplistTimes[0]!, 1)).toBeLessThan(256);
     }, 0);
   });
 

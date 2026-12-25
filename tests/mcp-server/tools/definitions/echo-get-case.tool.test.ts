@@ -892,6 +892,14 @@ describe('echoGetCaseTool', () => {
       const r1105 = await runToolContract(echoGetCaseTool, { case_id: 'CR_1105' });
       expect(r1105.isError).toBeFalsy();
       const sections = readSections(textOf(r1105.content));
+      expect(sections.get('Proceedings (6)')?.map((line) => line.slice(0, 10))).toEqual([
+        '08/27/1998',
+        '02/22/1999',
+        '02/23/1999',
+        '07/08/1999',
+        '10/25/1999',
+        '03/01/2001',
+      ]);
       expect(sections.get('Locations (2)')?.slice(0, 2)).toEqual([
         'LA — EPA Region 06 — 32.35244, -90.8777',
         'MS — EPA Region 04 — 32.35244, -90.8777',
