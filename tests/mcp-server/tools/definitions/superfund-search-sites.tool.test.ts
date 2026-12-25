@@ -9,6 +9,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { superfundSearchSitesTool } from '@/mcp-server/tools/definitions/superfund-search-sites.tool.js';
+import { invalidPostalStateError } from '@/mcp-server/tools/input-formats.js';
 import { DmapService } from '@/services/dmap/dmap-service.js';
 import {
   describeLocationRendering,
@@ -181,9 +182,35 @@ describe('superfundSearchSitesTool', () => {
   });
 
   it('rejects an unknown state code as invalid_state with its recovery, before any request', async () => {
-    expectInvalidState(await runToolContract(superfundSearchSitesTool, { state: 'ZZ' }));
+    expectInvalidState(
+      await runToolContract(superfundSearchSitesTool, { state: 'ZZ' }),
+      invalidPostalStateError.recovery,
+    );
     expect(mockSearchSuperfund).not.toHaveBeenCalled();
   });
+
+  it.each(['01', '06', '10', 'NN', 'nn', 'Navajo Nation'])(
+    'regression #91: rejects tribal/region state %s as invalid_state before any request and without stateNotice',
+    async (state) => {
+      const call = await runToolContract(superfundSearchSitesTool, { state });
+      expect(call.isError).toBe(true);
+      const structured = call.structuredContent as {
+        stateNotice?: string;
+        error?: { code?: number; data?: { reason?: string; recovery?: { hint?: string } } };
+      };
+      expect(structured.stateNotice).toBeUndefined();
+      expect(structured.error?.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(structured.error?.data?.reason).toBe('invalid_state');
+      const hint = structured.error?.data?.recovery?.hint ?? '';
+      if (state.toLowerCase() === 'nn' || state.toLowerCase() === 'navajo nation') {
+        expect(hint).toContain('AZ, NM, or UT');
+      } else {
+        expect(hint).toContain('2-letter USPS');
+      }
+      expect(textOf(call.content)).toContain(hint);
+      expect(mockSearchSuperfund).not.toHaveBeenCalled();
+    },
+  );
 
   it('returns sites for city filter', async () => {
     mockSearchSuperfund.mockResolvedValue({ items: [hanfordSite] });
@@ -289,11 +316,11 @@ describe('superfundSearchSitesTool', () => {
     expect(mockSearchSuperfund).not.toHaveBeenCalled();
   });
 
-  it("bounds name at 4,094 characters, DMAP's whole request-line limit, and says punctuation matches as written", () => {
+  it("bounds name at 4,094 characters, DMAP's whole request-line limit, and documents text folding", () => {
     const parse = (name: string) => superfundSearchSitesTool.input.safeParse({ name }).success;
     expect(parse('x'.repeat(4094))).toBe(true);
     expect(parse('x'.repeat(4095))).toBe(false);
-    expect(superfundSearchSitesTool.input.shape.name.description).toContain('matched as written');
+    expect(superfundSearchSitesTool.input.shape.name.description).toContain('Folds Latin accents');
   });
 
   it('throws radius_required when lat/lng provided without radius_miles', async () => {
@@ -490,6 +517,24 @@ describe('superfundSearchSitesTool', () => {
         expect(textOf(call.content)).toContain(message);
       },
     );
+
+    it('returns an early-stop continuation message instead of No Superfund sites found when offset=0 stops with nextOffset', async () => {
+      mockSearchSuperfund.mockResolvedValue({ items: [], nextOffset: 300 });
+      const call = await runToolContract(superfundSearchSitesTool, {
+        state: 'ID',
+        city: "Coeur d'Alene",
+      });
+      const structured = call.structuredContent as {
+        sites: unknown[];
+        message: string;
+        nextOffset: number;
+      };
+      expect(structured.sites).toEqual([]);
+      expect(structured.nextOffset).toBe(300);
+      expect(structured.message).not.toContain('No Superfund sites found.');
+      expect(structured.message).toContain('offset 300');
+      expect(textOf(call.content)).toContain(structured.message);
+    });
   });
 
   it("bounds city at 4,094 characters, DMAP's whole request-line limit", () => {
@@ -498,7 +543,7 @@ describe('superfundSearchSitesTool', () => {
     expect(parse('WAPPINGERS FALLS, TOWN OF WAPPINGER, TOWN OF POUGHKEEPSIE')).toBe(true);
     expect(parse('x'.repeat(4094))).toBe(true);
     expect(parse('x'.repeat(4095))).toBe(false);
-    expect(superfundSearchSitesTool.input.shape.city.description).toContain('matched as written');
+    expect(superfundSearchSitesTool.input.shape.city.description).toContain('St./Saint');
   });
 
   describe('DMAP input rejections through the real service', () => {

@@ -14,7 +14,7 @@ export const chemicalNameSchema = z
   .max(4094)
   .optional()
   .describe(
-    'Optional filter to restrict results to a specific chemical (partial match, case-insensitive). Commas, apostrophes, brackets, and Greek letters are matched as written, e.g. "4,4\'-Methylenedianiline".',
+    'Optional filter to restrict results to a specific chemical (partial match, case-insensitive). Latin accents, curly quotes, Unicode dashes, and repeated spaces are folded; other punctuation and Greek letters match as written, e.g. "4,4\'-Methylenedianiline".',
   );
 
 /** Optional `chemical_id` input: an exact TRI chemical ID. Pair with `normalizeChemicalId`. */
@@ -35,9 +35,11 @@ export function triEmptyResultHints({
   chemicalName: string | undefined;
   chemicalId: string | undefined;
 }): string[] {
-  const hints = ['TRI data lags ~18 months.'];
+  const hints = [
+    'Reports for a year are due the following July 1; omit year for the newest available.',
+  ];
   if (year !== undefined) {
-    const earlierYear = Math.min(year - 1, new Date().getFullYear() - 2);
+    const earlierYear = Math.min(year - 1, new Date().getUTCFullYear() - 1);
     hints.push(
       earlierYear >= 1987
         ? `For an earlier reporting period, try year ${earlierYear}, or remove year to search all available years.`

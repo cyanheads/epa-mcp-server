@@ -12,9 +12,13 @@ import { getDmapService } from '@/services/dmap/dmap-service.js';
 export const superfundSiteResource = resource('epa://superfund/{site_id}', {
   name: 'epa-superfund-site',
   description:
-    'Superfund site record from EPA SEMS by exact site ID or EPA ID. Returns source status and assessment metadata, location, coordinates, and every contaminant association. Associations do not establish current exposure or concentrations.',
+    'Superfund site record from EPA SEMS by exact site ID or EPA ID. Returns source status and assessment metadata, location, coordinates, and all recorded contaminants grouped by chemical (deduplicated media, EPA actions, action type codes, and operable units) with contaminantsTotal and associationsTotal. Associations do not establish current exposure or concentrations.',
   mimeType: 'application/json',
-  output: superfundSiteSchema.extend({ contaminants: superfundContaminantsSchema }),
+  output: superfundSiteSchema.extend({
+    contaminants: superfundContaminantsSchema,
+    contaminantsTotal: z.number().describe('Distinct chemicals'),
+    associationsTotal: z.number().describe('Distinct associations'),
+  }),
   errors: [
     {
       reason: 'site_not_found',
@@ -50,7 +54,15 @@ export const superfundSiteResource = resource('epa://superfund/{site_id}', {
   async handler(params, ctx) {
     ctx.log.info('epa://superfund resource', { siteId: params.site_id });
 
-    const { site, contaminants } = await getDmapService().getSuperfundSite(params.site_id, ctx);
-    return { ...site, contaminants };
+    const { site, contaminants, associationsTotal } = await getDmapService().getSuperfundSite(
+      params.site_id,
+      ctx,
+    );
+    return {
+      ...site,
+      contaminants,
+      contaminantsTotal: contaminants.length,
+      associationsTotal,
+    };
   },
 });

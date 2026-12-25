@@ -18,10 +18,14 @@ import { waterSearchSystemsTool } from '@/mcp-server/tools/definitions/water-sea
 import {
   type CurrentViolatorLookup,
   DmapService,
+  extractPlaceProbe,
+  foldDmapText,
   initDmapService,
+  placeNameKey,
+  placeVariantQualifier,
 } from '@/services/dmap/dmap-service.js';
 import { initEchoService, type SdwViolatorScope } from '@/services/echo/echo-service.js';
-import { answerAfter, hang, textOf } from '../../helpers.js';
+import { answerAfter, expectLinearCpu, hang, textOf } from '../../helpers.js';
 import newarkCoordinates from './fixtures/newark-superfund-coordinates.json' with { type: 'json' };
 import seattleCoordinates from './fixtures/seattle-superfund-coordinates.json' with {
   type: 'json',
@@ -109,6 +113,7 @@ function dmapRowMatches(row: DmapRow, filter: DmapFilter): boolean {
   const value = filter.value.toLowerCase();
   const head = value.split(',')[0]!;
   if (filter.operator === 'equals') return cell === head;
+  if (filter.operator === 'notEquals') return cell !== head;
   if (filter.operator === 'beginsWith') return cell.startsWith(head);
   if (filter.operator === 'contains') {
     const pattern = Array.from(head, (c) =>
@@ -608,7 +613,7 @@ describe('DmapService Superfund proximity candidates', () => {
     expect(urls).toHaveLength(4);
     for (const url of urls)
       expect(decodeURIComponent(url)).toContain(
-        '/fk_ref_state_code/equals/MO/and/city_name/contains/St_ Louis/and/zip_code/beginsWith/63101/and/npl_status_code/in/F,A/and/primary_latitude_decimal_val/beginsWith/',
+        '/fk_ref_state_code/equals/MO/and/city_name/contains/Louis/and/zip_code/beginsWith/63101/and/npl_status_code/in/F,A/and/primary_latitude_decimal_val/beginsWith/',
       );
   });
 
@@ -794,12 +799,12 @@ describe('DmapService Superfund paging', () => {
     },
   );
 
-  it('continues a punctuated city from the next exact match, skipping dropped near-variants', async () => {
+  it('continues a punctuated city from the next match, skipping dropped non-matches', async () => {
     const sites = [
       semsSite('0100001', "COEUR D'ALENE"),
-      ...['0100002', '0100003', '0100004', '0100005'].map((id) => semsSite(id, 'COEUR D ALENE')),
+      ...['0100002', '0100003', '0100004', '0100005'].map((id) => semsSite(id, 'COEUR LAKE')),
       semsSite('0100006', "COEUR D'ALENE"),
-      semsSite('0100007', "COEUR D'ALENE"),
+      semsSite('0100007', 'COEUR D ALENE'),
     ].toReversed();
     const urls = stubFakeDmap({ 'sems.envirofacts_site': sites });
     const service = makeService();
@@ -1166,25 +1171,16 @@ describe('DmapService facility TRI cap and order', () => {
   const TOOL_FAC = 'FACILITY0000001';
 
   const forms = (facilityId = 'FAC') => [
-    {
-      tri_facility_id: facilityId,
-      cas_chem_name: '1,3-Butadiene',
-      reporting_year: '1987',
-      doc_ctrl_num: 'A',
-    },
-    ...Array.from({ length: 500 }, (_, i) => ({
-      tri_facility_id: facilityId,
-      cas_chem_name: '1,3-Butadiene',
-      reporting_year: '2024',
-      doc_ctrl_num: `D${String(500 - i).padStart(3, '0')}`,
-    })),
+    triForm('A', facilityId, '1,3-Butadiene', 1987),
+    ...Array.from({ length: 500 }, (_, i) =>
+      triForm(`D${String(500 - i).padStart(3, '0')}`, facilityId, '1,3-Butadiene', 2024, {
+        ...(i === 0 && { air_total_release: 12, stack_release_na: '0', total_on_site_release: 12 }),
+      }),
+    ),
   ];
 
-  it('sorts an explicit-year request by submission number and merges the per-medium breakdown', async () => {
-    const urls = stubFakeDmap({
-      'tri.tri_reporting_form': forms(),
-      'tri.tri_release_qty': [qtyRow('D500', 'AIR STACK', '12')],
-    });
+  it('sorts an explicit-year request by submission number and reads per-medium breakdown in 1 request', async () => {
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': forms() });
     const page = await makeService().getTriReleases(
       { facilityId: 'FAC', year: 2024, limit: 500 },
       createMockContext(),
@@ -1192,26 +1188,26 @@ describe('DmapService facility TRI cap and order', () => {
     // Exactly 500 filings that year: the full page, and nothing follows it.
     expect(page.items).toHaveLength(500);
     expect(page).not.toHaveProperty('nextOffset');
-    expect(page.items.at(-1)).toMatchObject({ reportingYear: 2024, releasesToAirInLbs: 12 });
-    expect(urls[0]).toBe(
-      `https://data.epa.gov/dmapservice/tri.tri_reporting_form/tri_facility_id/equals/FAC/and/reporting_year/equals/2024${NEWEST_FIRST_SORT}/1:501/json`,
-    );
+    expect(page.items.at(-1)).toMatchObject({
+      reportingYear: 2024,
+      releasesToAirInLbs: 12,
+      totalOnSiteReleasesInLbs: 12,
+    });
+    expect(urls).toEqual([
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/tri_facility_id/equals/FAC/and/reporting_year/equals/2024${NEWEST_FIRST_SORT}/1:501/json`,
+    ]);
   });
 
-  it('sorts capped all-years filings newest-first with a submission tiebreak', async () => {
-    const urls = stubFakeDmap({ 'tri.tri_reporting_form': forms(), 'tri.tri_release_qty': [] });
+  it('sorts capped all-years filings newest-first with a submission tiebreak in 1 request', async () => {
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': forms() });
     const { items: releases } = await makeService().getTriReleases(
       { facilityId: 'FAC', chemicalName: '1,3-Butadiene', limit: 500 },
       createMockContext(),
     );
     expect(releases).toHaveLength(500);
     expect(releases.every((r) => r.reportingYear === 2024)).toBe(true);
-    expect(urls[0]).toContain(
-      '/sort/tri.tri_reporting_form.reporting_year:desc,tri.tri_reporting_form.doc_ctrl_num:asc/1:501/json',
-    );
-    const docs = urls.filter((url) => url.includes('/tri.tri_release_qty/')).flatMap(docInFilter);
-    expect(docs[0]).toBe('D001');
-    expect(docs.at(-1)).toBe('D500');
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain(`${NEWEST_FIRST_SORT}/1:501/json`);
     const { items: oldYear } = await makeService().getTriReleases(
       { facilityId: 'FAC', year: 1987 },
       createMockContext(),
@@ -1228,7 +1224,7 @@ describe('DmapService facility TRI cap and order', () => {
   ])(
     'discloses a capped lookup only when more filings follow, on both surfaces, year=%s',
     async (year, nextOffset) => {
-      stubFakeDmap({ 'tri.tri_reporting_form': forms(TOOL_FAC), 'tri.tri_release_qty': [] });
+      stubFakeDmap({ 'tri.tri_form_r_ez': forms(TOOL_FAC) });
       initDmapService({} as AppConfig, {} as StorageService);
       const original = DmapService.prototype.getTriReleases;
       vi.spyOn(DmapService.prototype, 'getTriReleases').mockImplementation(function (
@@ -1272,7 +1268,7 @@ describe('DmapService facility TRI cap and order', () => {
   );
 
   it('omits cap fields on an untruncated page and retains a successful empty result', async () => {
-    stubFakeDmap({ 'tri.tri_reporting_form': [], 'tri.tri_release_qty': [] });
+    stubFakeDmap({ 'tri.tri_form_r_ez': [] });
     initDmapService({} as AppConfig, {} as StorageService);
     const call = await runToolContract(triGetFacilityReleasesTool, { facility_id: TOOL_FAC });
     expect(call.isError).toBeFalsy();
@@ -1286,21 +1282,14 @@ describe('DmapService facility TRI cap and order', () => {
     'sorts later exact-text pages and stops at exhaustion with %s matches',
     async (count) => {
       // One more than the 501-row page, so the exact matches always sit on a later page.
-      const nearVariants = Array.from({ length: 501 }, (_, i) => ({
-        tri_facility_id: 'FAC',
-        cas_chem_name: '1X3-Butadiene',
-        reporting_year: '2024',
-        doc_ctrl_num: `V${i}`,
-      }));
-      const exact = Array.from({ length: count }, (_, i) => ({
-        tri_facility_id: 'FAC',
-        cas_chem_name: '1,3-Butadiene',
-        reporting_year: '2023',
-        doc_ctrl_num: `E${i}`,
-      }));
+      const nearVariants = Array.from({ length: 501 }, (_, i) =>
+        triForm(`V${i}`, 'FAC', '1X3-Butadiene', 2024),
+      );
+      const exact = Array.from({ length: count }, (_, i) =>
+        triForm(`E${i}`, 'FAC', '1,3-Butadiene', 2023),
+      );
       const urls = stubFakeDmap({
-        'tri.tri_reporting_form': [...nearVariants, ...exact],
-        'tri.tri_release_qty': [],
+        'tri.tri_form_r_ez': [...nearVariants, ...exact],
       });
       const ctx = createMockContext();
       const { items: releases } = await makeService().getTriReleases(
@@ -1311,7 +1300,7 @@ describe('DmapService facility TRI cap and order', () => {
       expect(
         releases.every((r) => r.reportingYear === 2023 && r.chemicalName === '1,3-Butadiene'),
       ).toBe(true);
-      const pages = urls.filter((url) => url.includes('/tri.tri_reporting_form/'));
+      const pages = urls.filter((url) => url.includes('/tri.tri_form_r_ez/'));
       // A 500-filing page reads 501 rows a page, so one extra match proves more follow.
       expect(pages).toHaveLength(2);
       expect(pages[0]).toContain(`${NEWEST_FIRST_SORT}/1:501/json`);
@@ -1326,35 +1315,35 @@ describe('DmapService.getTriReleases per-medium breakdown', () => {
     vi.restoreAllMocks();
   });
 
-  it('rolls up tri_release_qty into 4 media and joins on doc_ctrl_num', async () => {
+  it('reads all 4 media and EPA totals from one tri.tri_form_r_ez request', async () => {
     const urls = stubDmapFetch([
       {
-        match: '/tri.tri_reporting_form/',
+        match: '/tri.tri_form_r_ez/',
         rows: [
           {
             doc_ctrl_num: 'D1',
             tri_facility_id: 'FAC1',
             cas_chem_name: 'BENZENE',
             reporting_year: '2020',
+            form_type_ind: 'L',
             one_time_release_qty: 0,
+            one_time_release_qty_na: '0',
+            air_total_release: 220,
+            fugitive_release_na: '0',
+            stack_release_na: '0',
+            water_total_release: 50,
+            water_release_na_1: '0',
+            land_total_release: 235,
+            rcra_c_release_na: '0',
+            oth_disp_release_na: '0',
+            uninj_i_tot_rel: 200,
+            uninj_iiv_tot_rel: 0,
+            uninj_8795_tot_rel: 0,
+            uninj_i_release_na: '0',
+            total_on_site_release: 505,
+            total_off_site_release: 15,
+            total_on_off_site_release: 520,
           },
-        ],
-      },
-      {
-        match: '/tri.tri_release_qty/',
-        rows: [
-          qtyRow('D1', 'AIR FUG', 120),
-          qtyRow('D1', 'AIR STACK', 100),
-          {
-            doc_ctrl_num: 'D1',
-            environmental_medium: 'WATER',
-            total_release: 50,
-            release_na: '0',
-            water_sequence_num: '1',
-          },
-          qtyRow('D1', 'RCRA C', 30),
-          qtyRow('D1', 'OTH DISP', 5),
-          qtyRow('D1', 'UNINJ I', 200),
         ],
       },
     ]);
@@ -1366,91 +1355,45 @@ describe('DmapService.getTriReleases per-medium breakdown', () => {
 
     expect(releases).toHaveLength(1);
     const r = releases[0]!;
-    expect(r.releasesToAirInLbs).toBe(220); // 120 + 100
+    expect(r.releasesToAirInLbs).toBe(220);
     expect(r.releasesToWaterInLbs).toBe(50);
-    expect(r.releasesToLandInLbs).toBe(35); // RCRA C 30 + OTH DISP 5
+    // land_total_release (235) minus uninj (200) = 35
+    expect(r.releasesToLandInLbs).toBe(35);
     expect(r.releasesToUndergroundInjectionInLbs).toBe(200);
-    // one_time_release_qty keeps its own value, untouched by the breakdown.
     expect(r.oneTimeReleaseInLbs).toBe(0);
     expect(r.totalOnSiteReleasesInLbs).toBe(505);
-    // The forms request, then one breakdown request on doc_ctrl_num ranged 30 rows per submission.
+    expect(r.offSiteReleasesInLbs).toBe(15);
+    expect(r.totalReleasesInLbs).toBe(520);
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_reporting_form/tri_facility_id/equals/FAC1${NEWEST_FIRST_SORT}/1:26/json`,
-      'https://data.epa.gov/dmapservice/tri.tri_release_qty/doc_ctrl_num/in/D1/1:30/json',
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/tri_facility_id/equals/FAC1${NEWEST_FIRST_SORT}/1:26/json`,
     ]);
   });
 
-  it('keys each submission independently by doc_ctrl_num (no cross-contamination)', async () => {
+  it('preserves sparsity — media with all *_release_na="1"/null and 0 total are omitted', async () => {
     stubDmapFetch([
       {
-        match: '/tri.tri_reporting_form/',
-        rows: [
-          {
-            doc_ctrl_num: 'D1',
-            tri_facility_id: 'FAC1',
-            cas_chem_name: 'BENZENE',
-            reporting_year: '2020',
-          },
-          {
-            doc_ctrl_num: 'D2',
-            tri_facility_id: 'FAC1',
-            cas_chem_name: 'TOLUENE',
-            reporting_year: '2020',
-          },
-        ],
-      },
-      {
-        match: '/tri.tri_release_qty/',
-        rows: [qtyRow('D1', 'AIR FUG', 10), qtyRow('D2', 'WATER', 40)],
-      },
-    ]);
-
-    const { items: releases } = await makeService().getTriReleases(
-      { facilityId: 'FAC1' },
-      createMockContext(),
-    );
-
-    const benzene = releases.find((x) => x.chemicalName === 'BENZENE')!;
-    const toluene = releases.find((x) => x.chemicalName === 'TOLUENE')!;
-    expect(benzene.releasesToAirInLbs).toBe(10);
-    expect(benzene.releasesToWaterInLbs).toBeUndefined();
-    expect(toluene.releasesToWaterInLbs).toBe(40);
-    expect(toluene.releasesToAirInLbs).toBeUndefined();
-  });
-
-  it('preserves sparsity — release_na and range-coded rows never fabricate a 0', async () => {
-    stubDmapFetch([
-      {
-        match: '/tri.tri_reporting_form/',
+        match: '/tri.tri_form_r_ez/',
         rows: [
           {
             doc_ctrl_num: 'D3',
             tri_facility_id: 'FAC2',
             cas_chem_name: 'LEAD',
             reporting_year: '2019',
-          },
-        ],
-      },
-      {
-        match: '/tri.tri_release_qty/',
-        rows: [
-          qtyRow('D3', 'AIR FUG', 75),
-          // Not applicable to this submission — the 0 it carries must not surface as a release.
-          {
-            doc_ctrl_num: 'D3',
-            environmental_medium: 'UNINJ I',
-            total_release: 0,
-            release_na: '1',
-          },
-          // A Form R surface impoundment line (5.5.3A, RCRA Subtitle C) is an on-site land release.
-          qtyRow('D3', 'SI 5.5.3A', 8),
-          // Reported as a coarse range band, not a hard number — must not become 0.
-          {
-            doc_ctrl_num: 'D3',
-            environmental_medium: 'WATER',
-            total_release: null,
-            release_range_code: '1',
-            release_na: '0',
+            form_type_ind: 'L',
+            air_total_release: 75,
+            fugitive_release_na: '0',
+            stack_release_na: '1',
+            water_total_release: 0,
+            water_release_na_1: '1',
+            land_total_release: 8,
+            sub_surf_imp_release_na: '0',
+            rcra_c_release_na: '1',
+            uninj_i_tot_rel: 0,
+            uninj_i_release_na: '1',
+            uninj_iiv_release_na: '1',
+            total_on_site_release: 83,
+            total_off_site_release: 0,
+            total_on_off_site_release: 83,
           },
         ],
       },
@@ -1461,8 +1404,6 @@ describe('DmapService.getTriReleases per-medium breakdown', () => {
       createMockContext(),
     );
 
-    // Only the hard AIR FUG and SI 5.5.3A quantities land; no other field, zero or otherwise. The
-    // on-site total sums those two and leaves the range-coded water out.
     expect(releases).toEqual([
       {
         facilityId: 'FAC2',
@@ -1471,31 +1412,39 @@ describe('DmapService.getTriReleases per-medium breakdown', () => {
         releasesToAirInLbs: 75,
         releasesToLandInLbs: 8,
         totalOnSiteReleasesInLbs: 83,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 83,
       },
     ]);
   });
 
-  it('rounds each per-medium sum so binary-float noise never reaches the output', async () => {
-    const qty = (environmental_medium: string, total_release: number) => ({
-      doc_ctrl_num: 'D4',
-      environmental_medium,
-      total_release,
-      release_na: '0',
-    });
+  it('rounds computed uninj and land differences so binary-float noise or -0 never reaches output', async () => {
     stubDmapFetch([
       {
-        match: '/tri.tri_reporting_form/',
-        rows: [{ doc_ctrl_num: 'D4', tri_facility_id: 'FAC3', cas_chem_name: 'MERCURY' }],
-      },
-      {
-        match: '/tri.tri_release_qty/',
+        match: '/tri.tri_form_r_ez/',
         rows: [
-          qty('AIR FUG', 0.000894),
-          qty('AIR STACK', 0.000014),
-          qty('LAND TREA', 0.1),
-          qty('OTH LANDF', 0.2),
-          qty('WATER', 12345.678),
-          qty('UNINJ I', 1e-7),
+          {
+            doc_ctrl_num: 'D4',
+            tri_facility_id: 'FAC3',
+            cas_chem_name: 'MERCURY',
+            reporting_year: '2023',
+            form_type_ind: 'L',
+            air_total_release: 0.000908,
+            fugitive_release_na: '0',
+            water_total_release: 12345.678,
+            water_release_na_1: '0',
+            // 0.3 - (0.1 + 0.2) = -5.55e-17 in IEEE 754; must clamp to +0 (not negative or -0).
+            land_total_release: 0.3,
+            oth_disp_release_na: '0',
+            uninj_i_tot_rel: 0.1,
+            uninj_iiv_tot_rel: 0.2,
+            uninj_8795_tot_rel: 0,
+            uninj_i_release_na: '0',
+            uninj_iiv_release_na: '0',
+            total_on_site_release: 12345.978908,
+            total_off_site_release: 0,
+            total_on_off_site_release: 12345.978908,
+          },
         ],
       },
     ]);
@@ -1504,58 +1453,22 @@ describe('DmapService.getTriReleases per-medium breakdown', () => {
       items: [r],
     } = await makeService().getTriReleases({ facilityId: 'FAC3' }, createMockContext());
 
-    // Unrounded: 0.0009080000000000001 and 0.30000000000000004.
     expect(r!.releasesToAirInLbs).toBe(0.000908);
-    expect(r!.releasesToLandInLbs).toBe(0.3);
     expect(r!.releasesToWaterInLbs).toBe(12345.678);
-    expect(r!.releasesToUndergroundInjectionInLbs).toBe(1e-7);
+    expect(r!.releasesToUndergroundInjectionInLbs).toBe(0.3);
+    expect(Object.is(r!.releasesToLandInLbs, 0)).toBe(true);
   });
 
-  it('rolls the pre-2003 impoundment and pre-1996 landfill and injection codes into their media', async () => {
+  it('reads Rockport 2022 barium totals and per-medium breakdown from tri.tri_form_r_ez', async () => {
     stubDmapFetch([
       {
-        match: '/tri.tri_reporting_form/',
-        rows: [{ doc_ctrl_num: 'D5', tri_facility_id: 'FAC5', cas_chem_name: 'ARSENIC' }],
-      },
-      {
-        match: '/tri.tri_release_qty/',
-        rows: [
-          qtyRow('D5', 'SURF IMP', 10),
-          qtyRow('D5', 'LANDF8795', 3),
-          qtyRow('D5', 'UNINJ8795', 7),
-        ],
+        match: '/tri.tri_form_r_ez/',
+        rows: [ROCKPORT_BARIUM_FORM],
       },
     ]);
 
     const {
-      items: [r],
-    } = await makeService().getTriReleases({ facilityId: 'FAC5' }, createMockContext());
-
-    expect(r).toMatchObject({ releasesToLandInLbs: 13, releasesToUndergroundInjectionInLbs: 7 });
-  });
-
-  it('adds both Form R surface impoundment lines to land: Rockport 2022 barium is 955,005 lb', async () => {
-    stubDmapFetch([
-      {
-        match: '/tri.tri_reporting_form/',
-        rows: [
-          { ...ROCKPORT_BARIUM_FORM },
-          // Only an N/A and a range-coded impoundment line: no land quantity, never a 0.
-          triForm('D-RANGE', ROCKPORT_BARIUM_FORM.tri_facility_id, 'Mercury', 2022),
-        ],
-      },
-      {
-        match: '/tri.tri_release_qty/',
-        rows: [
-          ...ROCKPORT_BARIUM_RELEASE_QTY,
-          qtyRow('D-RANGE', 'SI 5.5.3A', null, '1', null),
-          qtyRow('D-RANGE', 'SI 5.5.3B', null, '0', '2'),
-        ],
-      },
-    ]);
-
-    const {
-      items: [barium, mercury],
+      items: [barium],
     } = await makeService().getTriReleases(
       { facilityId: ROCKPORT_BARIUM_FORM.tri_facility_id, year: 2022 },
       createMockContext(),
@@ -1568,135 +1481,115 @@ describe('DmapService.getTriReleases per-medium breakdown', () => {
       reportingYear: 2022,
       releasesToAirInLbs: 552,
       releasesToWaterInLbs: 1100,
-      // OTH LANDF 740,000 + SI 5.5.3B 215,000 + OTH DISP 5; SI 5.5.3A is N/A.
       releasesToLandInLbs: 955005,
       totalOnSiteReleasesInLbs: 956657,
+      offSiteReleasesInLbs: 0,
+      totalReleasesInLbs: 956657,
     });
-    expect(mercury).toEqual({
-      facilityId: '47635RCKPR2791N',
-      chemicalName: 'Mercury',
-      reportingYear: 2022,
-    });
-  });
-
-  it('converts a gram-reported surface impoundment quantity to pounds like the other land codes', async () => {
-    stubDmapFetch([
-      {
-        match: '/tri.tri_reporting_form/',
-        rows: [{ ...DIOXIN_FACILITY_FORMS[1], one_time_release_qty: null }],
-      },
-      {
-        match: '/tri.tri_release_qty/',
-        rows: [
-          qtyRow('1322220762367', 'SI 5.5.3A', 1, '0', null),
-          qtyRow('1322220762367', 'SI 5.5.3B', 2, '0', null),
-          qtyRow('1322220762367', 'LAND TREA', 0.0005809, '0', null),
-        ],
-      },
-    ]);
-
-    const {
-      items: [dioxin],
-    } = await makeService().getTriReleases({ facilityId: '96020CLLNS500MA' }, createMockContext());
-
-    // 3.0005809 g / 453.59237 g per lb, rounded to 12 significant digits.
-    expect(dioxin).toMatchObject({ reportedUnit: 'grams', releasesToLandInLbs: 0.00661514853083 });
   });
 });
 
-/** One tri.tri_release_qty row; `na` defaults to "0", and an omitted `range` leaves release_range_code off the wire. */
-function qtyRow(
-  doc: unknown,
-  medium: string,
-  total: number | string | null,
-  na = '0',
-  range?: string | null,
-): DmapRow {
-  return {
-    doc_ctrl_num: doc,
-    environmental_medium: medium,
-    total_release: total,
-    release_na: na,
-    release_range_code: range,
-  };
-}
-
-/** Rockport Plant (IN) 2022 barium compounds form, captured live from DMAP (2026-11-01). */
+/** Rockport Plant (IN) 2022 barium compounds tri.tri_form_r_ez row. */
 const ROCKPORT_BARIUM_FORM = {
   doc_ctrl_num: '1322221158328',
   tri_facility_id: '47635RCKPR2791N',
+  facility_name: 'ROCKPORT PLANT',
+  state_abbr: 'IN',
+  county_name: 'SPENCER',
   tri_chem_id: 'N040',
   cas_chem_name: 'Barium compounds (except for barium sulfate (CAS No. 7727-43-7))',
   reporting_year: '2022',
+  form_type_ind: 'L',
   one_time_release_qty: null,
+  one_time_release_qty_na: '1',
+  air_total_release: 552,
+  fugitive_release_na: '0',
+  stack_release_na: '0',
+  water_total_release: 1100,
+  water_release_na_1: '0',
+  land_total_release: 955005,
+  oth_landf_release_na: '0',
+  oth_surf_imp_release_na: '0',
+  oth_disp_release_na: '0',
+  rcra_c_release_na: '1',
+  land_trea_release_na: '1',
+  sub_surf_imp_release_na: '1',
+  uninj_i_tot_rel: 0,
+  uninj_iiv_tot_rel: 0,
+  uninj_8795_tot_rel: 0,
+  uninj_i_release_na: '1',
+  uninj_iiv_release_na: '1',
+  total_on_site_release: 956657,
+  total_off_site_release: 0,
+  total_on_off_site_release: 956657,
 };
 
-/** Every tri.tri_release_qty row of that form, captured live from DMAP (2026-11-01). */
-const ROCKPORT_BARIUM_RELEASE_QTY = (
-  [
-    ['LAND TREA', null, '1'],
-    ['OTH DISP', 5, '0'],
-    ['SI 5.5.3B', 215000, '0'],
-    ['SI 5.5.3A', null, '1'],
-    ['OTH LANDF', 740000, '0'],
-    ['RCRA C', null, '1'],
-    ['UNINJ IIV', null, '1'],
-    ['UNINJ I', null, '1'],
-    ['AIR STACK', 547, '0'],
-    ['AIR FUG', 5, '0'],
-    ['WATER', 1100, '0'],
-    ['WATER', 0, '0'],
-    ['WATER', 0, '0'],
-  ] as const
-).map(([medium, total, na]) => qtyRow(ROCKPORT_BARIUM_FORM.doc_ctrl_num, medium, total, na, null));
-
 /**
- * Facility 96020CLLNS500MA, reporting year 2022, captured live from DMAP (2026-10-08). The N150
- * form (dioxin and dioxin-like compounds) reports in grams; the N420 form (lead compounds) in
- * pounds. Neither tri_reporting_form nor tri_release_qty carries a unit column — tri_chem_id is
- * the only marker.
+ * Facility 96020CLLNS500MA, reporting year 2022, in tri.tri_form_r_ez shape. N150 (dioxin and
+ * dioxin-like compounds) reports in grams; N420 (lead compounds) in pounds.
  */
 const DIOXIN_FACILITY_FORMS = [
   {
     doc_ctrl_num: '1322220762153',
     tri_facility_id: '96020CLLNS500MA',
+    facility_name: 'COLLINS PINE CO',
+    state_abbr: 'CA',
+    county_name: 'PLUMAS',
     tri_chem_id: 'N420',
     cas_chem_name: 'Lead compounds',
     reporting_year: 2022,
+    form_type_ind: 'L',
     one_time_release_qty: null,
+    one_time_release_qty_na: '1',
+    air_total_release: 2.21,
+    stack_release_na: '0',
+    water_total_release: 0,
+    water_release_na_1: '1',
+    land_total_release: 26.3,
+    land_trea_release_na: '0',
+    uninj_i_tot_rel: 0,
+    uninj_iiv_tot_rel: 0,
+    uninj_8795_tot_rel: 0,
+    uninj_i_release_na: '1',
+    total_on_site_release: 28.51,
+    total_off_site_release: 0,
+    total_on_off_site_release: 28.51,
   },
   {
     doc_ctrl_num: '1322220762367',
     tri_facility_id: '96020CLLNS500MA',
+    facility_name: 'COLLINS PINE CO',
+    state_abbr: 'CA',
+    county_name: 'PLUMAS',
     tri_chem_id: 'N150',
     cas_chem_name: 'Dioxin and dioxin-like compounds',
     reporting_year: 2022,
+    form_type_ind: 'L',
     one_time_release_qty: 2,
+    one_time_release_qty_na: '0',
+    air_total_release: 0.073914,
+    stack_release_na: '0',
+    water_total_release: 0,
+    water_release_na_1: '1',
+    land_total_release: 0.0005809,
+    land_trea_release_na: '0',
+    uninj_i_tot_rel: 0,
+    uninj_iiv_tot_rel: 0,
+    uninj_8795_tot_rel: 0,
+    uninj_i_release_na: '1',
+    total_on_site_release: 0.0744949,
+    total_off_site_release: 0.5,
+    total_on_off_site_release: 0.5744949,
   },
 ];
-const DIOXIN_FACILITY_RELEASE_QTY = [
-  ['1322220762367', 'LAND TREA', 0.0005809],
-  ['1322220762367', 'AIR STACK', 0.073914],
-  ['1322220762153', 'LAND TREA', 26.3],
-  ['1322220762153', 'AIR STACK', 2.21],
-].map(([doc, medium, total]) => ({
-  doc_ctrl_num: doc,
-  environmental_medium: medium,
-  total_release: total,
-  release_na: '0',
-  release_range_code: null,
-}));
 
 describe('DmapService TRI dioxin quantities (reported in grams)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('getTriReleases converts an N150 form from grams to pounds and marks the unit', async () => {
-    stubDmapFetch([
-      { match: '/tri.tri_reporting_form/', rows: DIOXIN_FACILITY_FORMS },
-      { match: '/tri.tri_release_qty/', rows: DIOXIN_FACILITY_RELEASE_QTY },
-    ]);
+  it('getTriReleases converts an N150 form (totals, media, one-time) from grams to pounds and marks the unit', async () => {
+    stubDmapFetch([{ match: '/tri.tri_form_r_ez/', rows: DIOXIN_FACILITY_FORMS }]);
 
     const {
       items: [lead, dioxin],
@@ -1716,6 +1609,8 @@ describe('DmapService TRI dioxin quantities (reported in grams)', () => {
       releasesToAirInLbs: 0.000162952476471,
       releasesToLandInLbs: 1.28066528103e-6,
       totalOnSiteReleasesInLbs: 0.000164233141752,
+      offSiteReleasesInLbs: 0.00110231131092,
+      totalReleasesInLbs: 0.00126654445268,
     });
     // Pound-reported chemicals pass through unconverted and unmarked.
     expect(lead).toEqual({
@@ -1726,16 +1621,26 @@ describe('DmapService TRI dioxin quantities (reported in grams)', () => {
       releasesToAirInLbs: 2.21,
       releasesToLandInLbs: 26.3,
       totalOnSiteReleasesInLbs: 28.51,
+      offSiteReleasesInLbs: 0,
+      totalReleasesInLbs: 28.51,
     });
   });
 
-  it('marks an N150 form with no quantities without fabricating any', async () => {
+  it('marks a sparse N150 form with no quantities without fabricating any', async () => {
     stubDmapFetch([
       {
-        match: '/tri.tri_reporting_form/',
-        rows: [{ ...DIOXIN_FACILITY_FORMS[1], one_time_release_qty: null }],
+        match: '/tri.tri_form_r_ez/',
+        rows: [
+          {
+            doc_ctrl_num: '1322220762367',
+            tri_facility_id: '96020CLLNS500MA',
+            tri_chem_id: 'N150',
+            cas_chem_name: 'Dioxin and dioxin-like compounds',
+            reporting_year: 2022,
+            form_type_ind: 'L',
+          },
+        ],
       },
-      { match: '/tri.tri_release_qty/', rows: [] },
     ]);
 
     const {
@@ -1751,32 +1656,37 @@ describe('DmapService TRI dioxin quantities (reported in grams)', () => {
     });
   });
 
-  it('searchTriReleases converts N150 records with and without the breakdown', async () => {
-    const tables = {
-      'tri.tri_facility': [triFacility('96020CLLNS500MA', 'COLLINS PINE CO', 'CA', 'PLUMAS')],
-      'tri.tri_reporting_form': DIOXIN_FACILITY_FORMS,
-      'tri.tri_release_qty': DIOXIN_FACILITY_RELEASE_QTY,
-    };
+  it('searchTriReleases converts N150 records with and without the breakdown in 1 request each', async () => {
+    const tables = { 'tri.tri_form_r_ez': DIOXIN_FACILITY_FORMS };
 
-    stubFakeDmap(tables);
+    const urlsWith = stubFakeDmap(tables);
     const { items: withBreakdown } = await makeService().searchTriReleases(
       { state: 'CA', county: 'PLUMAS', year: 2022, limit: 5, includeReleaseBreakdown: true },
       createMockContext(),
     );
     vi.restoreAllMocks();
-    stubFakeDmap(tables);
+    const urlsWithout = stubFakeDmap(tables);
     const { items: withoutBreakdown } = await makeService().searchTriReleases(
       { state: 'CA', county: 'PLUMAS', year: 2022, limit: 5 },
       createMockContext(),
     );
 
+    expect(urlsWith).toHaveLength(1);
+    expect(urlsWithout).toHaveLength(1);
     expect(withBreakdown[1]).toMatchObject({
       reportedUnit: 'grams',
       oneTimeReleaseInLbs: 0.0044092452437,
       releasesToAirInLbs: 0.000162952476471,
       releasesToLandInLbs: 1.28066528103e-6,
+      totalOnSiteReleasesInLbs: 0.000164233141752,
+      offSiteReleasesInLbs: 0.00110231131092,
+      totalReleasesInLbs: 0.00126654445268,
     });
-    expect(withBreakdown[0]).toMatchObject({ releasesToAirInLbs: 2.21, releasesToLandInLbs: 26.3 });
+    expect(withBreakdown[0]).toMatchObject({
+      releasesToAirInLbs: 2.21,
+      releasesToLandInLbs: 26.3,
+      totalOnSiteReleasesInLbs: 28.51,
+    });
     expect(withBreakdown[0]).not.toHaveProperty('reportedUnit');
     expect(withoutBreakdown[1]).toEqual({
       facilityId: '96020CLLNS500MA',
@@ -1787,77 +1697,87 @@ describe('DmapService TRI dioxin quantities (reported in grams)', () => {
       reportingYear: 2022,
       reportedUnit: 'grams',
       oneTimeReleaseInLbs: 0.0044092452437,
+      totalOnSiteReleasesInLbs: 0.000164233141752,
+      offSiteReleasesInLbs: 0.00110231131092,
+      totalReleasesInLbs: 0.00126654445268,
     });
   });
 });
-
-/**
- * tri.tri_release_qty rows captured live from DMAP (OR, reporting year 2022, 2026-10-08), trimmed
- * to the columns the rollup reads. 1322220659559 mixes a hard AIR STACK quantity with a range-coded
- * AIR FUG row and release_na rows (including the "SI 5.5.3*" impoundment lines); 1322220789794 is
- * release_na on every medium; 1322221249042 reports hard zeros; 1322220687305 has no rows at all.
- */
-const OR_2022_RELEASE_QTY = [
-  ['1322220659559', 'AIR STACK', 17.123, '0', null],
-  ['1322220659559', 'AIR FUG', null, '0', '1'],
-  ['1322220659559', 'OTH DISP', null, '1', null],
-  ['1322220659559', 'SI 5.5.3B', null, '1', null],
-  ['1322220659559', 'UNINJ I', null, '1', null],
-  ['1322220659559', 'WATER', null, '1', null],
-  ['1322220789794', 'AIR STACK', null, '1', null],
-  ['1322220789794', 'AIR FUG', null, '1', null],
-  ['1322220789794', 'SI 5.5.3A', null, '1', null],
-  ['1322220789794', 'WATER', null, '1', null],
-  ['1322221249042', 'AIR FUG', 0, '0', null],
-  ['1322221249042', 'AIR STACK', 0, '0', null],
-  ['1322221249042', 'RCRA C', null, '1', null],
-].map(([doc, medium, total, na, range]) => ({
-  doc_ctrl_num: doc,
-  environmental_medium: medium,
-  total_release: total,
-  release_na: na,
-  release_range_code: range,
-}));
 
 describe('DmapService.searchTriReleases per-medium breakdown', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('merges the per-medium rollup into each kept record, preserving sparsity', async () => {
+  it('returns totals by default and adds per-medium fields from the same row when breakdown is enabled', async () => {
     const urls = stubFakeDmap({
-      'tri.tri_facility': [
-        triFacility('97321RCNPC3009S', 'FACILITY A', 'OR', 'LINN'),
-        triFacility('97487MRCDS2500W', 'FACILITY B', 'OR', 'DOUGLAS'),
-      ],
-      'tri.tri_reporting_form': [
+      'tri.tri_form_r_ez': [
         {
           doc_ctrl_num: '1322220659559',
           tri_facility_id: '97321RCNPC3009S',
+          facility_name: 'FACILITY A',
+          state_abbr: 'OR',
+          county_name: 'LINN',
           cas_chem_name: 'Lead compounds',
           reporting_year: '2022',
+          form_type_ind: 'L',
           one_time_release_qty: 4,
+          one_time_release_qty_na: '0',
+          air_total_release: 22.123,
+          stack_release_na: '0',
+          fugitive_release_na: '0',
+          fugitive_release_range_code: '1',
+          water_total_release: 0,
+          water_release_na_1: '1',
+          land_total_release: 0,
+          oth_disp_release_na: '1',
+          uninj_i_tot_rel: 0,
+          uninj_i_release_na: '1',
+          total_on_site_release: 22.123,
+          total_off_site_release: 0,
+          total_on_off_site_release: 22.123,
         },
         {
           doc_ctrl_num: '1322220789794',
           tri_facility_id: '97321RCNPC3009S',
+          facility_name: 'FACILITY A',
+          state_abbr: 'OR',
+          county_name: 'LINN',
           cas_chem_name: 'Zinc compounds',
           reporting_year: '2022',
+          form_type_ind: 'L',
+          air_total_release: 0,
+          fugitive_release_na: '1',
+          stack_release_na: '1',
+          water_total_release: 0,
+          water_release_na_1: '1',
+          land_total_release: 0,
+          rcra_c_release_na: '1',
+          total_on_site_release: 0,
+          total_off_site_release: 100,
+          total_on_off_site_release: 100,
         },
         {
           doc_ctrl_num: '1322221249042',
           tri_facility_id: '97487MRCDS2500W',
+          facility_name: 'FACILITY B',
+          state_abbr: 'OR',
+          county_name: 'DOUGLAS',
           cas_chem_name: 'Methanol',
           reporting_year: '2022',
-        },
-        {
-          doc_ctrl_num: '1322220687305',
-          tri_facility_id: '97487MRCDS2500W',
-          cas_chem_name: 'Ammonia',
-          reporting_year: '2022',
+          form_type_ind: 'L',
+          air_total_release: 0,
+          fugitive_release_na: '0',
+          stack_release_na: '0',
+          water_total_release: 0,
+          water_release_na_1: '1',
+          land_total_release: 0,
+          rcra_c_release_na: '1',
+          total_on_site_release: 0,
+          total_off_site_release: 0,
+          total_on_off_site_release: 0,
         },
       ],
-      'tri.tri_release_qty': OR_2022_RELEASE_QTY,
     });
 
     const { items: releases } = await makeService().searchTriReleases(
@@ -1865,7 +1785,7 @@ describe('DmapService.searchTriReleases per-medium breakdown', () => {
       createMockContext(),
     );
 
-    // In submission-number order, the sort a single-year search sends.
+    expect(urls).toHaveLength(1);
     expect(releases).toEqual([
       {
         facilityId: '97321RCNPC3009S',
@@ -1873,29 +1793,25 @@ describe('DmapService.searchTriReleases per-medium breakdown', () => {
         countyName: 'LINN',
         chemicalName: 'Lead compounds',
         reportingYear: 2022,
-        // one_time_release_qty keeps its own value; the media already count it.
         oneTimeReleaseInLbs: 4,
-        // AIR STACK 17.123; the range-coded AIR FUG row adds nothing.
-        releasesToAirInLbs: 17.123,
-        totalOnSiteReleasesInLbs: 17.123,
+        releasesToAirInLbs: 22.123,
+        totalOnSiteReleasesInLbs: 22.123,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 22.123,
+        includesRangeEstimate: true,
       },
-      // No tri_release_qty rows at all — none of the four fields.
-      {
-        facilityId: '97487MRCDS2500W',
-        facilityName: 'FACILITY B',
-        countyName: 'DOUGLAS',
-        chemicalName: 'Ammonia',
-        reportingYear: 2022,
-      },
-      // Every medium release_na — none of the four fields, no fabricated 0.
+      // Every medium N/A — none of the four medium fields, while off-site total still surfaces.
       {
         facilityId: '97321RCNPC3009S',
         facilityName: 'FACILITY A',
         countyName: 'LINN',
         chemicalName: 'Zinc compounds',
         reportingYear: 2022,
+        totalOnSiteReleasesInLbs: 0,
+        offSiteReleasesInLbs: 100,
+        totalReleasesInLbs: 100,
       },
-      // Reported hard zeros stay zeros.
+      // Reported hard air zeros stay zeros; N/A water & land stay omitted.
       {
         facilityId: '97487MRCDS2500W',
         facilityName: 'FACILITY B',
@@ -1904,62 +1820,43 @@ describe('DmapService.searchTriReleases per-medium breakdown', () => {
         reportingYear: 2022,
         releasesToAirInLbs: 0,
         totalOnSiteReleasesInLbs: 0,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 0,
       },
     ]);
-
-    const breakdownUrls = urls.filter((u) => u.includes('/tri.tri_release_qty/'));
-    expect(breakdownUrls).toHaveLength(1);
-    expect(breakdownUrls[0]).toContain(
-      '/doc_ctrl_num/in/1322220659559%2C1322220687305%2C1322220789794%2C1322221249042/',
-    );
-    // The search request, then the one breakdown request after it.
-    expect(urls).toHaveLength(2);
-    expect(urls[1]).toBe(breakdownUrls[0]);
   });
 
-  /** 51 WA facilities; the first and the last filed a form, every other one filed nothing. */
-  const firstAndLast = {
-    'tri.tri_facility': [
-      ...Array.from({ length: 50 }, (_, index) =>
-        triFacility(`FAC${String(index).padStart(3, '0')}`, `Facility ${index}`, 'WA', 'KING'),
-      ),
-      triFacility('LATE1', 'Late Match', 'WA', 'KING'),
-    ],
-    'tri.tri_reporting_form': [
-      { ...triForm('EARLY', 'FAC000', 'Benzene', 2022), one_time_release_qty: 7 },
-      triForm('LATE', 'LATE1', 'Toluene', 2022),
-    ],
-    'tri.tri_release_qty': [
-      qtyRow('EARLY', 'WATER', 12),
-      qtyRow('LATE', 'UNINJ I', 9),
-      qtyRow('LATE', 'LANDF8795', 3),
+  const twoForms = {
+    'tri.tri_form_r_ez': [
+      triForm('EARLY', 'FAC000', 'Benzene', 2022, {
+        facility_name: 'Facility 0',
+        state_abbr: 'WA',
+        county_name: 'KING',
+        one_time_release_qty: 7,
+        one_time_release_qty_na: '0',
+        water_total_release: 12,
+        water_release_na_1: '0',
+        total_on_site_release: 12,
+        total_off_site_release: 0,
+        total_on_off_site_release: 12,
+      }),
+      triForm('LATE', 'LATE1', 'Toluene', 2022, {
+        facility_name: 'Late Match',
+        state_abbr: 'WA',
+        county_name: 'KING',
+        land_total_release: 12,
+        landf_8795_release_na: '0',
+        uninj_i_tot_rel: 9,
+        uninj_i_release_na: '0',
+        total_on_site_release: 12,
+        total_off_site_release: 5,
+        total_on_off_site_release: 17,
+      }),
     ],
   };
 
-  it('adds both Form R surface impoundment lines to land on a breakdown search', async () => {
-    stubFakeDmap({
-      'tri.tri_facility': [triFacility('47635RCKPR2791N', 'ROCKPORT PLANT', 'IN', 'SPENCER')],
-      'tri.tri_reporting_form': [ROCKPORT_BARIUM_FORM],
-      'tri.tri_release_qty': ROCKPORT_BARIUM_RELEASE_QTY,
-    });
-
-    const {
-      items: [barium],
-    } = await makeService().searchTriReleases(
-      { state: 'IN', county: 'SPENCER', year: 2022, includeReleaseBreakdown: true },
-      createMockContext(),
-    );
-
-    expect(barium).toMatchObject({
-      facilityId: '47635RCKPR2791N',
-      releasesToAirInLbs: 552,
-      releasesToWaterInLbs: 1100,
-      releasesToLandInLbs: 955005,
-    });
-  });
-
-  it('makes exactly one breakdown request for matches anywhere in the state', async () => {
-    const urls = stubFakeDmap(firstAndLast);
+  it('adds per-medium fields in the same single request across the state', async () => {
+    const urls = stubFakeDmap(twoForms);
 
     const { items: releases } = await makeService().searchTriReleases(
       { state: 'WA', limit: 5, includeReleaseBreakdown: true },
@@ -1967,69 +1864,34 @@ describe('DmapService.searchTriReleases per-medium breakdown', () => {
     );
 
     expect(releases).toEqual([
-      expect.objectContaining({ facilityId: 'FAC000', releasesToWaterInLbs: 12 }),
+      expect.objectContaining({
+        facilityId: 'FAC000',
+        releasesToWaterInLbs: 12,
+        totalOnSiteReleasesInLbs: 12,
+      }),
       expect.objectContaining({
         facilityId: 'LATE1',
         releasesToUndergroundInjectionInLbs: 9,
         releasesToLandInLbs: 3,
+        totalOnSiteReleasesInLbs: 12,
+        offSiteReleasesInLbs: 5,
+        totalReleasesInLbs: 17,
       }),
     ]);
-    expect(urls).toHaveLength(2);
-    const breakdownUrls = urls.filter((u) => u.includes('/tri.tri_release_qty/'));
-    expect(breakdownUrls).toHaveLength(1);
-    expect(breakdownUrls[0]).toContain('/doc_ctrl_num/in/EARLY%2CLATE/');
-  });
-
-  it('requests the breakdown only for the records the limit keeps', async () => {
-    const urls = stubFakeDmap({
-      'tri.tri_facility': [triFacility('FAC1', 'ACME', 'WA', 'KING')],
-      'tri.tri_reporting_form': [
-        triForm('KEEP1', 'FAC1', 'Benzene', 2022),
-        triForm('KEEP2', 'FAC1', 'Toluene', 2022),
-        // Older than the two kept forms, so the newest-first sort puts it past the limit.
-        triForm('DROP3', 'FAC1', 'Xylene', 2021),
-      ],
-      'tri.tri_release_qty': [],
-    });
-
-    const { items: releases } = await makeService().searchTriReleases(
-      { state: 'WA', limit: 2, includeReleaseBreakdown: true },
-      createMockContext(),
-    );
-
-    expect(releases.map((r) => r.chemicalName)).toEqual(['Benzene', 'Toluene']);
-    const breakdownUrl = urls.find((u) => u.includes('/tri.tri_release_qty/'));
-    expect(breakdownUrl).toContain('/doc_ctrl_num/in/KEEP1%2CKEEP2/');
-    expect(breakdownUrl).not.toContain('DROP3');
-  });
-
-  it('skips the breakdown request when the search keeps no records', async () => {
-    const urls = stubFakeDmap({
-      'tri.tri_facility': [triFacility('FAC1', 'ACME', 'WA', 'KING')],
-      'tri.tri_reporting_form': [triForm('D2022', 'FAC1', 'Benzene', 2022)],
-    });
-
-    const { items: releases } = await makeService().searchTriReleases(
-      { state: 'WA', year: 1990, includeReleaseBreakdown: true },
-      createMockContext(),
-    );
-
-    expect(releases).toEqual([]);
     expect(urls).toHaveLength(1);
   });
 
   it.each([
     ['omitted', {}],
     ['false', { includeReleaseBreakdown: false }],
-  ])('makes no breakdown request and carries no media when the flag is %s', async (_, flag) => {
-    const urls = stubFakeDmap(firstAndLast);
+  ])('returns totals but omits per-medium fields when the flag is %s', async (_, flag) => {
+    const urls = stubFakeDmap(twoForms);
 
     const { items: releases } = await makeService().searchTriReleases(
       { state: 'WA', limit: 5, ...flag },
       createMockContext(),
     );
 
-    // Both matches kept, the one-time quantity kept, no medium field on any record.
     expect(releases).toEqual([
       {
         facilityId: 'FAC000',
@@ -2038,6 +1900,9 @@ describe('DmapService.searchTriReleases per-medium breakdown', () => {
         chemicalName: 'Benzene',
         reportingYear: 2022,
         oneTimeReleaseInLbs: 7,
+        totalOnSiteReleasesInLbs: 12,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 12,
       },
       {
         facilityId: 'LATE1',
@@ -2045,6 +1910,9 @@ describe('DmapService.searchTriReleases per-medium breakdown', () => {
         countyName: 'KING',
         chemicalName: 'Toluene',
         reportingYear: 2022,
+        totalOnSiteReleasesInLbs: 12,
+        offSiteReleasesInLbs: 5,
+        totalReleasesInLbs: 17,
       },
     ]);
     expect(urls).toHaveLength(1);
@@ -2056,17 +1924,11 @@ describe('DmapService.searchTriReleases request shape', () => {
     vi.restoreAllMocks();
   });
 
-  const joinPath = '/join/tri.tri_reporting_form/tri_facility_id/equals/tri_facility_id';
-
-  it('joins the forms to the state facilities in one request ranged 1:limit+1', async () => {
+  it('queries tri.tri_form_r_ez directly in one request ranged 1:limit+1', async () => {
     const urls = stubFakeDmap({
-      'tri.tri_facility': [
-        triFacility('FAC1', 'ACME', 'WA', 'KING'),
-        triFacility('FAC2', 'BETA', 'WA', 'KING'),
-      ],
-      'tri.tri_reporting_form': [
-        triForm('D1', 'FAC1', 'Benzene', 2023),
-        triForm('D2', 'FAC2', 'Toluene', 2023),
+      'tri.tri_form_r_ez': [
+        triSearchRow('D1', 'FAC1', 'ACME', 'WA', 'KING', 'Benzene', 2023),
+        triSearchRow('D2', 'FAC2', 'BETA', 'WA', 'KING', 'Toluene', 2023),
       ],
     });
 
@@ -2077,12 +1939,12 @@ describe('DmapService.searchTriReleases request shape', () => {
 
     expect(releases.map((r) => r.facilityId)).toEqual(['FAC1']);
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/WA${joinPath}${NEWEST_FIRST_SORT}/1:2/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/WA${NEWEST_FIRST_SORT}/1:2/json`,
     ]);
   });
 
-  it('defaults to 25 joined rows, reading one more to see whether more follow', async () => {
-    const urls = stubFakeDmap({ 'tri.tri_facility': [], 'tri.tri_reporting_form': [] });
+  it('defaults to 25 rows, reading one more to see whether more follow', async () => {
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': [] });
 
     await makeService().searchTriReleases({ state: 'WA' }, createMockContext());
 
@@ -2090,15 +1952,11 @@ describe('DmapService.searchTriReleases request shape', () => {
     expect(urls[0]).toMatch(/\/1:26\/json$/);
   });
 
-  it('filters facilities on county_name before the join and forms on year and chemical after it', async () => {
+  it('combines state, county, year, and chemical filters on tri.tri_form_r_ez without a join', async () => {
     const urls = stubFakeDmap({
-      'tri.tri_facility': [
-        triFacility('98001PRMSB1234X', 'PRIMUS AUBURN', 'WA', 'KING'),
-        triFacility('98402PIERC', 'PIERCE PLANT', 'WA', 'PIERCE'),
-      ],
-      'tri.tri_reporting_form': [
-        triForm('K1', '98001PRMSB1234X', 'Chromium', 2023),
-        triForm('P1', '98402PIERC', 'Chromium', 2023),
+      'tri.tri_form_r_ez': [
+        triSearchRow('K1', '98001PRMSB1234X', 'PRIMUS AUBURN', 'WA', 'KING', 'Chromium', 2023),
+        triSearchRow('P1', '98402PIERC', 'PIERCE PLANT', 'WA', 'PIERCE', 'Chromium', 2023),
       ],
     });
 
@@ -2109,14 +1967,15 @@ describe('DmapService.searchTriReleases request shape', () => {
 
     expect(releases).toEqual([]);
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/WA/and/county_name/contains/KING${joinPath}/and/reporting_year/equals/2023/and/cas_chem_name/contains/chromium%20compounds${NEWEST_FIRST_SORT}/1:6/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/WA/and/county_name/contains/KING/and/reporting_year/equals/2023/and/cas_chem_name/contains/chromium%20compounds${NEWEST_FIRST_SORT}/1:6/json`,
     ]);
   });
 
-  it('encodes a multi-word county and returns nothing when no facility matches', async () => {
+  it('encodes a multi-word county and returns nothing when no row matches', async () => {
     const urls = stubFakeDmap({
-      'tri.tri_facility': [triFacility('99701FRBNK', 'FAIRBANKS PLANT', 'AK', 'NORTH SLOPE')],
-      'tri.tri_reporting_form': [triForm('F1', '99701FRBNK', 'Lead', 2022)],
+      'tri.tri_form_r_ez': [
+        triSearchRow('F1', '99701FRBNK', 'FAIRBANKS PLANT', 'AK', 'NORTH SLOPE', 'Lead', 2022),
+      ],
     });
 
     const { items: releases } = await makeService().searchTriReleases(
@@ -2126,45 +1985,75 @@ describe('DmapService.searchTriReleases request shape', () => {
 
     expect(releases).toEqual([]);
     expect(urls).toHaveLength(1);
-    expect(urls[0]).toContain(`/county_name/contains/FAIRBANKS%20NORTH%20STAR${joinPath}/`);
+    expect(urls[0]).toContain(
+      '/tri.tri_form_r_ez/state_abbr/equals/AK/and/county_name/contains/FAIRBANKS%20NORTH%20STAR/',
+    );
   });
 });
 
-/** A tri.tri_facility row. */
-function triFacility(id: string, name: string, state: string, county: string): DmapRow {
-  return { tri_facility_id: id, facility_name: name, state_abbr: state, county_name: county };
-}
-
-/** A tri.tri_reporting_form row. */
-function triForm(doc: string, facilityId: string, chemical: string, year: number): DmapRow {
+/** A minimal tri.tri_form_r_ez row for facility lookups. */
+function triForm(
+  doc: string,
+  facilityId: string,
+  chemical: string,
+  year: number,
+  extra: DmapRow = {},
+): DmapRow {
   return {
     doc_ctrl_num: doc,
     tri_facility_id: facilityId,
     cas_chem_name: chemical,
     reporting_year: String(year),
+    form_type_ind: 'L',
+    ...extra,
   };
 }
 
+/** A tri.tri_form_r_ez row carrying facility search columns. */
+function triSearchRow(
+  doc: string,
+  facilityId: string,
+  facilityName: string,
+  state: string,
+  county: string,
+  chemical: string,
+  year: number,
+  extra: DmapRow = {},
+): DmapRow {
+  return triForm(doc, facilityId, chemical, year, {
+    facility_name: facilityName,
+    state_abbr: state,
+    county_name: county,
+    ...extra,
+  });
+}
+
 /**
- * A state with `count` facilities in which only the last one filed a 2022 form — every earlier
- * facility filed in 2019 — the shape of a sparse year filter in a large state.
+ * A state with `count` rows in which only the last one filed in 2022 — every earlier row filed
+ * in 2019 — the shape of a sparse year filter in a large state.
  */
 function sparseState(count: number): Record<string, DmapRow[]> {
-  const facilities = Array.from({ length: count }, (_, n) =>
-    triFacility(`TX${String(n).padStart(5, '0')}`, `PLANT ${n}`, 'TX', 'HARRIS'),
-  );
-  const forms = facilities.map((facility, n) =>
-    triForm(
-      `DOC${n}`,
-      facility.tri_facility_id as string,
-      'Benzene',
-      n === count - 1 ? 2022 : 2019,
-    ),
-  );
   return {
-    'tri.tri_facility': facilities,
-    'tri.tri_reporting_form': forms,
-    'tri.tri_release_qty': [qtyRow(`DOC${count - 1}`, 'AIR STACK', 5)],
+    'tri.tri_form_r_ez': Array.from({ length: count }, (_, n) =>
+      triSearchRow(
+        `DOC${n}`,
+        `TX${String(n).padStart(5, '0')}`,
+        `PLANT ${n}`,
+        'TX',
+        'HARRIS',
+        'Benzene',
+        n === count - 1 ? 2022 : 2019,
+        n === count - 1
+          ? {
+              air_total_release: 5,
+              stack_release_na: '0',
+              total_on_site_release: 5,
+              total_off_site_release: 0,
+              total_on_off_site_release: 5,
+            }
+          : {},
+      ),
+    ),
   };
 }
 
@@ -2174,19 +2063,13 @@ describe('DmapService.searchTriReleases against DMAP semantics', () => {
   });
 
   const tables = {
-    'tri.tri_facility': [
-      triFacility('98001KINGA', 'KING ALPHA', 'WA', 'KING'),
-      triFacility('98402PIERC', 'PIERCE PLANT', 'WA', 'PIERCE'),
-      triFacility('98002KINGB', 'KING BETA', 'WA', 'KING'),
-      triFacility('97201PORTL', 'PORTLAND PLANT', 'OR', 'MULTNOMAH'),
-    ],
-    'tri.tri_reporting_form': [
-      triForm('A1', '98001KINGA', 'Lead', 2022),
-      triForm('A2', '98001KINGA', 'Lead compounds', 2021),
-      triForm('A3', '98001KINGA', 'Toluene', 2022),
-      triForm('P1', '98402PIERC', 'Lead', 2022),
-      triForm('B1', '98002KINGB', 'Lead compounds', 2022),
-      triForm('O1', '97201PORTL', 'Lead', 2022),
+    'tri.tri_form_r_ez': [
+      triSearchRow('A1', '98001KINGA', 'KING ALPHA', 'WA', 'KING', 'Lead', 2022),
+      triSearchRow('A2', '98001KINGA', 'KING ALPHA', 'WA', 'KING', 'Lead compounds', 2021),
+      triSearchRow('A3', '98001KINGA', 'KING ALPHA', 'WA', 'KING', 'Toluene', 2022),
+      triSearchRow('P1', '98402PIERC', 'PIERCE PLANT', 'WA', 'PIERCE', 'Lead', 2022),
+      triSearchRow('B1', '98002KINGB', 'KING BETA', 'WA', 'KING', 'Lead compounds', 2022),
+      triSearchRow('O1', '97201PORTL', 'PORTLAND PLANT', 'OR', 'MULTNOMAH', 'Lead', 2022),
     ],
   };
 
@@ -2243,15 +2126,11 @@ describe('DmapService.searchTriReleases against DMAP semantics', () => {
     expect(releases).toEqual([]);
   });
 
-  it('finds matches spread across more than one 50-facility stretch of the state', async () => {
-    const facilities = Array.from({ length: 120 }, (_, n) =>
-      triFacility(`WA${String(n).padStart(3, '0')}`, `PLANT ${n}`, 'WA', 'KING'),
-    );
+  it('finds matches spread across a large state in one request', async () => {
     stubFakeDmap({
-      'tri.tri_facility': facilities,
-      'tri.tri_reporting_form': [
-        triForm('FIRST', 'WA000', 'Benzene', 2022),
-        triForm('LAST', 'WA119', 'Benzene', 2022),
+      'tri.tri_form_r_ez': [
+        triSearchRow('FIRST', 'WA000', 'PLANT 0', 'WA', 'KING', 'Benzene', 2022),
+        triSearchRow('LAST', 'WA119', 'PLANT 119', 'WA', 'KING', 'Benzene', 2022),
       ],
     });
 
@@ -2275,11 +2154,11 @@ describe('DmapService.searchTriReleases against DMAP semantics', () => {
     await expect(search).rejects.toMatchObject({ name: 'AbortError' });
   });
 
-  it('finds a sparse match in a large state with one request, however many facilities precede it', async () => {
+  it('finds a sparse match in a large state with one request, with or without breakdown', async () => {
     const urls = stubFakeDmap(sparseState(2000));
 
     const { items: releases } = await makeService().searchTriReleases(
-      { state: 'TX', year: 2022, limit: 200 },
+      { state: 'TX', year: 2022, limit: 200, includeReleaseBreakdown: true },
       createMockContext(),
     );
 
@@ -2290,6 +2169,10 @@ describe('DmapService.searchTriReleases against DMAP semantics', () => {
         countyName: 'HARRIS',
         chemicalName: 'Benzene',
         reportingYear: 2022,
+        releasesToAirInLbs: 5,
+        totalOnSiteReleasesInLbs: 5,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 5,
       },
     ]);
     expect(urls).toHaveLength(1);
@@ -2299,15 +2182,18 @@ describe('DmapService.searchTriReleases against DMAP semantics', () => {
     // county_name `contains` LAKE also matches LAKE OF THE WOODS (live: MN, "Lake County", 2022).
     initDmapService({} as AppConfig, {} as StorageService);
     stubFakeDmap({
-      'tri.tri_facility': [
-        triFacility('55616LPTWO', 'TWO HARBORS SIDING', 'MN', 'LAKE'),
-        triFacility('56623BDTMI', 'BAUDETTE MILL', 'MN', 'LAKE OF THE WOODS'),
-        triFacility('55604GRMRA', 'GRAND MARAIS PLANT', 'MN', 'COOK'),
-      ],
-      'tri.tri_reporting_form': [
-        triForm('L1', '55616LPTWO', 'Formaldehyde', 2022),
-        triForm('W1', '56623BDTMI', 'Methanol', 2022),
-        triForm('C1', '55604GRMRA', 'Lead', 2022),
+      'tri.tri_form_r_ez': [
+        triSearchRow('L1', '55616LPTWO', 'TWO HARBORS SIDING', 'MN', 'LAKE', 'Formaldehyde', 2022),
+        triSearchRow(
+          'W1',
+          '56623BDTMI',
+          'BAUDETTE MILL',
+          'MN',
+          'LAKE OF THE WOODS',
+          'Methanol',
+          2022,
+        ),
+        triSearchRow('C1', '55604GRMRA', 'GRAND MARAIS PLANT', 'MN', 'COOK', 'Lead', 2022),
       ],
     });
 
@@ -2343,19 +2229,6 @@ describe('DmapService.searchTriReleases against DMAP semantics', () => {
     expect(sections[0]).not.toContain('LAKE OF THE WOODS');
     expect(sections[1]).toContain('BAUDETTE MILL (56623BDTMI)');
     expect(sections[1]).toMatch(/^\*\*County:\*\* LAKE OF THE WOODS$/m);
-  });
-
-  it('adds the breakdown to a sparse search with exactly one more request', async () => {
-    const urls = stubFakeDmap(sparseState(2000));
-
-    const { items: releases } = await makeService().searchTriReleases(
-      { state: 'TX', year: 2022, limit: 200, includeReleaseBreakdown: true },
-      createMockContext(),
-    );
-
-    expect(releases).toEqual([expect.objectContaining({ releasesToAirInLbs: 5 })]);
-    expect(urls).toHaveLength(2);
-    expect(urls[1]).toContain('/tri.tri_release_qty/doc_ctrl_num/in/DOC1999/');
   });
 });
 
@@ -2573,11 +2446,11 @@ describe('DmapService.searchWaterSystems county served', () => {
       'CALCASIEU',
     ],
     [
-      'a period, sent as a wildcard',
+      'a period and St. prefix, probed by distinctive word',
       'ST. TAMMANY',
       'St. Tammany Parish',
-      'St Tammany Parish',
-      'ST_%20TAMMANY',
+      'St. Tammany East Parish',
+      'TAMMANY',
     ],
     [
       'an independent city beside its county',
@@ -2940,6 +2813,324 @@ describe("DmapService.searchWaterSystems current violators among a ZIP's or coun
   });
 });
 
+describe('DmapService.searchWaterSystems name filter (#100)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // Modeled on live DMAP captures (dmap-27..30): Las Deltas, Flint MI, St. Paul, O'Brien.
+  const lasDeltasRow: DmapRow = {
+    pwsid: 'CA1000054',
+    pws_name: 'LAS DELTAS MUTUAL WATER COMPANY',
+    primacy_agency_code: 'CA',
+    city_name: 'CLOVIS',
+    zip_code: '93611',
+    pws_type_code: 'CWS',
+    primary_source_code: 'GWP',
+    population_served_count: 375,
+    pws_activity_code: 'A',
+  };
+  const flintRows: DmapRow[] = [
+    {
+      pwsid: 'MI0002310',
+      pws_name: 'FLINT, CITY OF',
+      primacy_agency_code: 'MI',
+      city_name: 'FLINT',
+      zip_code: '48502',
+      pws_type_code: 'CWS',
+      primary_source_code: 'SWP',
+      population_served_count: 81252,
+      pws_activity_code: 'A',
+    },
+    {
+      pwsid: 'MI0002320',
+      pws_name: 'FLINT TOWNSHIP',
+      primacy_agency_code: 'MI',
+      city_name: 'FLINT',
+      zip_code: '48532',
+      pws_type_code: 'CWS',
+      primary_source_code: 'SWP',
+      population_served_count: 20142,
+      pws_activity_code: 'N',
+    },
+    {
+      pwsid: 'AZ0403310',
+      pws_name: 'FLINTSTONES BEDROCK CITY',
+      primacy_agency_code: 'AZ',
+      city_name: 'WILLIAMS',
+      zip_code: '86046',
+      pws_type_code: 'TNCWS',
+      primary_source_code: 'GW',
+      population_served_count: 100,
+      pws_activity_code: 'A',
+    },
+  ];
+
+  it('searches by name alone in one PWSID-sorted request and sets totalCount when whole match fits', async () => {
+    const urls = stubFakeDmap({ 'sdwis.water_system': [lasDeltasRow, ...flintRows] });
+
+    const page = await makeService().searchWaterSystems(
+      { name: 'Las Deltas' },
+      createMockContext(),
+    );
+
+    expect(page).toEqual({
+      items: [
+        {
+          pwsid: 'CA1000054',
+          name: 'LAS DELTAS MUTUAL WATER COMPANY',
+          state: 'CA',
+          city: 'CLOVIS',
+          zip: '93611',
+          type: 'CWS',
+          primarySourceCode: 'GWP',
+          populationServed: 375,
+          isActive: true,
+        },
+      ],
+      totalCount: 1,
+    });
+    expect(urls).toEqual([
+      `${WATER_SYSTEM_URL}/pws_name/contains/Las%20Deltas${BY_PWSID_SORT}/1:26/json`,
+    ]);
+  });
+
+  it('combines name with state, zipCode, pwsType, and activeOnly on the base table', async () => {
+    const urls = stubFakeDmap({ 'sdwis.water_system': flintRows });
+
+    const page = await makeService().searchWaterSystems(
+      { name: 'Flint', state: 'MI', zipCode: '48502', pwsType: 'community', activeOnly: true },
+      createMockContext(),
+    );
+
+    expect(page.items.map((s) => s.pwsid)).toEqual(['MI0002310']);
+    expect(page.totalCount).toBe(1);
+    expect(urls).toEqual([
+      `${WATER_SYSTEM_URL}/primacy_agency_code/equals/MI/and/zip_code/beginsWith/48502/and/pws_name/contains/Flint/and/pws_type_code/equals/CWS/and/pws_activity_code/equals/A${BY_PWSID_SORT}/1:26/json`,
+    ]);
+  });
+
+  it.each([
+    [
+      'St. Paul',
+      'St_%20Paul',
+      [
+        waterSystem(1, { pwsid: '083090048', pws_name: 'ST. PAULS MISSION SCHOOL WATER' }),
+        waterSystem(2, { pwsid: 'CA2400176', pws_name: 'ST. PAUL LUTHERAN DAY CARE' }),
+        waterSystem(3, { pwsid: 'MN0000001', pws_name: 'ST-PAUL MUNICIPAL WATER' }),
+      ],
+      ['083090048', 'CA2400176'],
+    ],
+    [
+      "O'Brien",
+      'O_Brien',
+      [
+        waterSystem(1, { pwsid: 'ART000968', pws_name: "O'BRIEN'S PIZZA PUB" }),
+        waterSystem(2, { pwsid: 'CA1502038', pws_name: "JOE O'BRIEN INC WATER SYSTEM" }),
+        waterSystem(3, { pwsid: 'CA9999999', pws_name: 'O BRIEN TRAILER PARK' }),
+      ],
+      ['ART000968', 'CA1502038'],
+    ],
+  ])(
+    'wildcards punctuated name %j as %s and drops near-variants via passesChecks',
+    async (name, sent, rows, expectedPwsids) => {
+      const urls = stubFakeDmap({ 'sdwis.water_system': rows });
+
+      const page = await makeService().searchWaterSystems({ name }, createMockContext());
+
+      expect(page.items.map((s) => s.pwsid)).toEqual(expectedPwsids);
+      expect(page.totalCount).toBe(expectedPwsids.length);
+      expect(urls).toEqual([
+        `${WATER_SYSTEM_URL}/pws_name/contains/${sent}${BY_PWSID_SORT}/1:100/json`,
+      ]);
+    },
+  );
+
+  it('pages a punctuated name past dropped near-variants and discloses a 3-page limit stop', async () => {
+    const rows = [
+      waterSystem(1, { pws_name: "O'BRIEN WATER CO" }),
+      ...Array.from({ length: 349 }, (_, i) =>
+        waterSystem(i + 2, { pws_name: `O BRIEN VARIANT ${i + 2}` }),
+      ),
+    ];
+    stubFakeDmap({ 'sdwis.water_system': rows });
+    const ctx = createMockContext();
+
+    const page = await makeService().searchWaterSystems({ name: "O'Brien", limit: 5 }, ctx);
+
+    expect(page.items.map((s) => s.pwsid)).toEqual([pwsidOf(1)]);
+    expect(page.nextOffset).toBe(300);
+    expect(getEnrichment(ctx)).toMatchObject({
+      notice:
+        '"O\'Brien" was searched with a one-character wildcard in place of punctuation, and the first 300 rows matching the wildcard held 1 match spelled as given, so more may exist past them. Narrow the search with other filters or more of the text.',
+    });
+  });
+
+  it('keeps pws_name on the base table and county_served on the join, checking both in passesChecks', async () => {
+    const systems = [
+      waterSystem(1, {
+        pwsid: 'MN0000001',
+        primacy_agency_code: 'MN',
+        pws_name: 'ST. PAUL REGIONAL WATER',
+        county_served: 'Ramsey',
+      }),
+      // Near-variant name in exact county: must be dropped by name passesChecks.
+      waterSystem(2, {
+        pwsid: 'MN0000002',
+        primacy_agency_code: 'MN',
+        pws_name: 'ST-PAUL WATER WORKS',
+        county_served: 'Ramsey',
+      }),
+      // Exact name in longer county: must be dropped by county passesChecks.
+      waterSystem(3, {
+        pwsid: 'MN0000003',
+        primacy_agency_code: 'MN',
+        pws_name: 'ST. PAUL SUBURBAN WATER',
+        county_served: 'Ramsey North',
+      }),
+    ];
+    const urls = stubFakeDmap(countyTables(systems));
+
+    const page = await makeService().searchWaterSystems(
+      { state: 'MN', county: 'RAMSEY', name: 'St. Paul' },
+      createMockContext(),
+    );
+
+    expect(page.items.map((s) => s.pwsid)).toEqual(['MN0000001']);
+    expect(page.totalCount).toBe(1);
+    expect(urls).toEqual([
+      `${WATER_SYSTEM_URL}/primacy_agency_code/equals/MN/and/pws_name/contains/St_%20Paul/join/sdwis.geographic_area/pwsid/equals/pwsid/and/county_served/contains/RAMSEY${BY_PWSID_SORT}/1:100/json`,
+    ]);
+  });
+
+  it.each([
+    ['name alone', { name: 'Flint' }, ['AZ0403310', 'MI0002310', 'MI0002320'], ['MI0002310']],
+    ['name + state', { name: 'Flint', state: 'MI' }, ['MI0002310', 'MI0002320'], ['MI0002310']],
+    ['name + zipCode', { name: 'Flint', zipCode: '48502' }, ['MI0002310'], ['MI0002310']],
+  ])(
+    'routes %s + has_violation through pageCurrentViolatorsAmong (p_pid, never state list)',
+    async (_, filter, expectedAsked, expectedKept) => {
+      const urls = stubFakeDmap({ 'sdwis.water_system': flintRows });
+      const { lookup, scopes } = fakeViolatorLookup([
+        { pwsid: 'MI0002310', state: 'MI' },
+        { pwsid: 'MI9999999', state: 'MI' },
+      ]);
+
+      const page = await makeService().searchWaterSystems(
+        { ...filter, currentViolators: lookup },
+        createMockContext(),
+      );
+
+      expect(page).toEqual({
+        items: expectedKept.map((pwsid) => expect.objectContaining({ pwsid, hasViolation: true })),
+        totalCount: expectedKept.length,
+      });
+      expect(scopes).toEqual([{ pwsids: expectedAsked }]);
+      expect(urls).toHaveLength(1);
+      expect(rangeOf(urls[0]!)).toBe('1:1000');
+    },
+  );
+
+  it('applies both punctuated name and county checks before ECHO lookup on name + state + county + has_violation', async () => {
+    const systems = [
+      waterSystem(1, {
+        pwsid: 'MN0000001',
+        primacy_agency_code: 'MN',
+        pws_name: 'ST. PAUL REGIONAL WATER',
+        county_served: 'Ramsey',
+      }),
+      waterSystem(2, {
+        pwsid: 'MN0000002',
+        primacy_agency_code: 'MN',
+        pws_name: 'ST-PAUL WATER WORKS',
+        county_served: 'Ramsey',
+      }),
+      waterSystem(3, {
+        pwsid: 'MN0000003',
+        primacy_agency_code: 'MN',
+        pws_name: 'ST. PAUL SUBURBAN WATER',
+        county_served: 'Ramsey North',
+      }),
+    ];
+    const urls = stubFakeDmap(countyTables(systems));
+    // All three are violators in ECHO; only MN0000001 passes both checks and should be queried.
+    const { lookup, scopes } = fakeViolatorLookup(
+      ['MN0000001', 'MN0000002', 'MN0000003'].map((pwsid) => ({ pwsid, state: 'MN' })),
+    );
+
+    const page = await makeService().searchWaterSystems(
+      { state: 'MN', county: 'RAMSEY', name: 'St. Paul', currentViolators: lookup },
+      createMockContext(),
+    );
+
+    expect(page).toEqual({
+      items: [expect.objectContaining({ pwsid: 'MN0000001', hasViolation: true })],
+      totalCount: 1,
+    });
+    expect(scopes).toEqual([{ pwsids: ['MN0000001'] }]);
+    expect(urls).toHaveLength(1);
+    expect(rangeOf(urls[0]!)).toBe('1:1000');
+  });
+
+  it('emits the 1,000-row early-stop notice and nextOffset on name + state + has_violation and bounds ECHO to 5 batches', async () => {
+    const systems = Array.from({ length: 1100 }, (_, i) =>
+      waterSystem(i + 1, {
+        pwsid: `MI${String(i + 1).padStart(7, '0')}`,
+        primacy_agency_code: 'MI',
+        pws_name: `FLINT WATER SYSTEM ${i + 1}`,
+      }),
+    );
+    const urls = stubFakeDmap({ 'sdwis.water_system': systems });
+    const { lookup, scopes } = fakeViolatorLookup([
+      { pwsid: 'MI0000500', state: 'MI' },
+      { pwsid: 'MI0001050', state: 'MI' },
+    ]);
+    const ctx = createMockContext();
+    const service = makeService();
+
+    const first = await service.searchWaterSystems(
+      { name: 'Flint', state: 'MI', currentViolators: lookup, limit: 10 },
+      ctx,
+    );
+    const second = await service.searchWaterSystems(
+      {
+        name: 'Flint',
+        state: 'MI',
+        currentViolators: lookup,
+        offset: first.nextOffset!,
+        limit: 10,
+      },
+      createMockContext(),
+    );
+
+    expect(first).toEqual({
+      items: [expect.objectContaining({ pwsid: 'MI0000500', hasViolation: true })],
+      nextOffset: 1000,
+    });
+    expect(getEnrichment(ctx)).toMatchObject({
+      notice:
+        'The violation check read 1,000 systems from offset 0 and found 1 with a current violation; systems from offset 1,000 on were not checked in this call.',
+    });
+    expect(second.items.map((s) => s.pwsid)).toEqual(['MI0001050']);
+    expect(second).not.toHaveProperty('nextOffset');
+    // 5 batches of 200 for the first 1,000 rows, plus 1 batch of 100 for the remaining 100 rows.
+    expect(scopes.map((s) => ('pwsids' in s ? s.pwsids.length : 0))).toEqual([
+      200, 200, 200, 200, 200, 100,
+    ]);
+    expect(urls.map(rangeOf)).toEqual(['1:1000', '1001:2000']);
+  });
+
+  it.each([
+    ['no letter or digit', '...', 'unmatchable_filter'],
+    ['a name too long for one request', 'A'.repeat(4050), 'filter_too_long'],
+  ])('rejects a name with %s before any request', async (_, name, reason) => {
+    const urls = stubFakeDmap({ 'sdwis.water_system': flintRows });
+
+    await expect(
+      makeService().searchWaterSystems({ name }, createMockContext()),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.ValidationError, data: { reason } });
+    expect(urls).toEqual([]);
+  });
+});
+
 describe('DmapService one-based row ranges', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -2950,8 +3141,9 @@ describe('DmapService one-based row ranges', () => {
       tri_facility_id: 'FAC1',
       cas_chem_name: `Chemical ${i + 1}`,
       reporting_year: '2022',
+      form_type_ind: 'L',
     }));
-    const urls = stubPagedDmapFetch([{ match: '/tri.tri_reporting_form/', table: forms }]);
+    const urls = stubPagedDmapFetch([{ match: '/tri.tri_form_r_ez/', table: forms }]);
 
     const page = await makeService().getTriReleases({ facilityId: 'FAC1' }, createMockContext());
 
@@ -2959,30 +3151,6 @@ describe('DmapService one-based row ranges', () => {
     expect(page.items.at(-1)?.chemicalName).toBe('Chemical 25');
     expect(page.nextOffset).toBe(25);
     expect(urls[0]).toContain('/1:26/json');
-  });
-
-  it('fetchReleaseBreakdown reads 30 rows per submission, the last one included', async () => {
-    const qty = ['D1', 'D2'].flatMap((doc) =>
-      Array.from({ length: 30 }, () => qtyRow(doc, 'AIR FUG', 1)),
-    );
-    const urls = stubPagedDmapFetch([
-      {
-        match: '/tri.tri_reporting_form/',
-        table: [
-          { doc_ctrl_num: 'D1', tri_facility_id: 'FAC1', cas_chem_name: 'Benzene' },
-          { doc_ctrl_num: 'D2', tri_facility_id: 'FAC1', cas_chem_name: 'Toluene' },
-        ],
-      },
-      { match: '/tri.tri_release_qty/', table: qty },
-    ]);
-
-    const { items: releases } = await makeService().getTriReleases(
-      { facilityId: 'FAC1' },
-      createMockContext(),
-    );
-
-    expect(releases.map((r) => r.releasesToAirInLbs)).toEqual([30, 30]);
-    expect(urls.find((u) => u.includes('/tri.tri_release_qty/'))).toContain('/1:60/json');
   });
 
   it('searchSuperfund returns the full limit for a state search', async () => {
@@ -3026,45 +3194,102 @@ describe('DmapService one-based row ranges', () => {
 });
 
 /**
- * Alaska facilities and reporting forms captured live from DMAP (2026-10-16), trimmed. In table
- * order the state's first joined rows are ALASKA PULP CORP's 1990s forms; the newest year on file
- * is 2024.
+ * Alaska tri.tri_form_r_ez rows modeled on live DMAP captures (2026-10-16). In table order the
+ * state's first rows are ALASKA PULP CORP's 1990s forms; the newest year on file is 2024.
  */
 const AK_TABLES = {
-  'tri.tri_facility': [
-    triFacility('99835LSKPLMILE6', 'ALASKA PULP CORP', 'AK', 'SITKA'),
-    triFacility('99752RDDGP90MIL', 'RED DOG OPERATIONS', 'AK', 'NORTHWEST ARCTIC BOROUGH'),
-    triFacility(
+  'tri.tri_form_r_ez': [
+    triSearchRow(
+      '1394085314363',
+      '99835LSKPLMILE6',
+      'ALASKA PULP CORP',
+      'AK',
+      'SITKA',
+      'Polychlorinated biphenyls',
+      1994,
+    ),
+    triSearchRow(
+      '1392060208939',
+      '99835LSKPLMILE6',
+      'ALASKA PULP CORP',
+      'AK',
+      'SITKA',
+      'Acetone',
+      1992,
+      {
+        air_total_release: 750,
+        fugitive_release_na: '0',
+        total_on_site_release: 750,
+        total_off_site_release: 0,
+        total_on_off_site_release: 750,
+      },
+    ),
+    triSearchRow(
+      '1392060208941',
+      '99835LSKPLMILE6',
+      'ALASKA PULP CORP',
+      'AK',
+      'SITKA',
+      'Ammonia',
+      1992,
+    ),
+    triSearchRow(
+      '1324222523654',
+      '99752RDDGP90MIL',
+      'RED DOG OPERATIONS',
+      'AK',
+      'NORTHWEST ARCTIC BOROUGH',
+      'Lead compounds',
+      2024,
+    ),
+    triSearchRow(
+      '1324222523639',
+      '99752RDDGP90MIL',
+      'RED DOG OPERATIONS',
+      'AK',
+      'NORTHWEST ARCTIC BOROUGH',
+      'Cyanide compounds',
+      2024,
+    ),
+    triSearchRow(
+      '1324222523641',
+      '99752RDDGP90MIL',
+      'RED DOG OPERATIONS',
+      'AK',
+      'NORTHWEST ARCTIC BOROUGH',
+      'Ammonia',
+      2024,
+    ),
+    triSearchRow(
+      '1324222469734',
       '99901SCSTG1300S',
       'U.S. COAST GUARD BASE KETCHIKAN',
       'AK',
       'KETCHIKAN GATEWAY BOROUGH',
+      'Lead',
+      2024,
+      {
+        air_total_release: 0.5,
+        stack_release_na: '0',
+        total_on_site_release: 0.5,
+        total_off_site_release: 0,
+        total_on_off_site_release: 0.5,
+      },
     ),
-  ],
-  'tri.tri_reporting_form': [
-    triForm('1394085314363', '99835LSKPLMILE6', 'Polychlorinated biphenyls', 1994),
-    triForm('1392060208939', '99835LSKPLMILE6', 'Acetone', 1992),
-    triForm('1392060208941', '99835LSKPLMILE6', 'Ammonia', 1992),
-    triForm('1324222523654', '99752RDDGP90MIL', 'Lead compounds', 2024),
-    triForm('1324222523639', '99752RDDGP90MIL', 'Cyanide compounds', 2024),
-    triForm('1324222523641', '99752RDDGP90MIL', 'Ammonia', 2024),
-    triForm('1324222469734', '99901SCSTG1300S', 'Lead', 2024),
-  ],
-  'tri.tri_release_qty': [
-    qtyRow('1324222469734', 'AIR STACK', 0.5),
-    qtyRow('1392060208939', 'AIR FUG', 750),
   ],
 };
 
 const NEWEST_FIRST_SORT =
-  '/sort/tri.tri_reporting_form.reporting_year:desc,tri.tri_reporting_form.doc_ctrl_num:asc';
+  '/sort/tri.tri_form_r_ez.reporting_year:desc,tri.tri_form_r_ez.doc_ctrl_num:asc';
+
+const BY_TOTAL_RELEASES_SORT =
+  '/sort/tri.tri_form_r_ez.total_on_off_site_release:desc,tri.tri_form_r_ez.doc_ctrl_num:asc';
 
 describe('DmapService.searchTriReleases result order', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  const joinPath = '/join/tri.tri_reporting_form/tri_facility_id/equals/tri_facility_id';
   const yearDoc = (r: { reportingYear: number; facilityId: string; chemicalName: string }) =>
     `${r.reportingYear} ${r.facilityId} ${r.chemicalName}`;
 
@@ -3085,7 +3310,7 @@ describe('DmapService.searchTriReleases result order', () => {
       '1992 99835LSKPLMILE6 Acetone',
     ]);
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/AK${joinPath}${NEWEST_FIRST_SORT}/1:7/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/AK${NEWEST_FIRST_SORT}/1:7/json`,
     ]);
   });
 
@@ -3108,8 +3333,6 @@ describe('DmapService.searchTriReleases result order', () => {
   it('sorts after the county and chemical filters and before the row range', async () => {
     const urls = stubFakeDmap(AK_TABLES);
 
-    // Both borough facilities filed a 2024 lead form; table order puts RED DOG's first, the
-    // submission-number tiebreak puts the Coast Guard's first, and limit 1 keeps only one.
     const { items: releases } = await makeService().searchTriReleases(
       { state: 'AK', county: 'BOROUGH', chemicalName: 'lead', limit: 1 },
       createMockContext(),
@@ -3117,7 +3340,7 @@ describe('DmapService.searchTriReleases result order', () => {
 
     expect(releases.map(yearDoc)).toEqual(['2024 99901SCSTG1300S Lead']);
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/AK/and/county_name/contains/BOROUGH${joinPath}/and/cas_chem_name/contains/lead${NEWEST_FIRST_SORT}/1:2/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/AK/and/county_name/contains/BOROUGH/and/cas_chem_name/contains/lead${NEWEST_FIRST_SORT}/1:2/json`,
     ]);
   });
 
@@ -3136,11 +3359,11 @@ describe('DmapService.searchTriReleases result order', () => {
       '2024 99752RDDGP90MIL Lead compounds',
     ]);
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/AK${joinPath}/and/reporting_year/equals/2024${NEWEST_FIRST_SORT}/1:6/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/AK/and/reporting_year/equals/2024${NEWEST_FIRST_SORT}/1:6/json`,
     ]);
   });
 
-  it('adds the breakdown to the sorted records it keeps', async () => {
+  it('adds the breakdown from the same single request', async () => {
     const urls = stubFakeDmap(AK_TABLES);
 
     const { items: releases } = await makeService().searchTriReleases(
@@ -3157,11 +3380,11 @@ describe('DmapService.searchTriReleases result order', () => {
         reportingYear: 2024,
         releasesToAirInLbs: 0.5,
         totalOnSiteReleasesInLbs: 0.5,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 0.5,
       },
     ]);
-    expect(urls[1]).toBe(
-      'https://data.epa.gov/dmapservice/tri.tri_release_qty/doc_ctrl_num/in/1324222469734/1:30/json',
-    );
+    expect(urls).toHaveLength(1);
   });
 
   it('carries the newest-first records on both tool surfaces', async () => {
@@ -3187,11 +3410,10 @@ describe('DmapService TRI paging', () => {
     vi.restoreAllMocks();
   });
 
-  const joinPath = '/join/tri.tri_reporting_form/tri_facility_id/equals/tri_facility_id';
   const docsOf = (releases: unknown[], tables: Record<string, DmapRow[]>) =>
     releases.map((release) => {
       const { facilityId, chemicalName, reportingYear } = release as Record<string, unknown>;
-      return tables['tri.tri_reporting_form']!.find(
+      return tables['tri.tri_form_r_ez']!.find(
         (form) =>
           form.tri_facility_id === facilityId &&
           form.cas_chem_name === chemicalName &&
@@ -3216,11 +3438,10 @@ describe('DmapService TRI paging', () => {
 
     expect(urls.slice(1).map(rangeOf)).toEqual(['1:4', '4:7', '7:10', '8:11', '41:44']);
     expect(urls[1]).toBe(
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/AK${joinPath}${NEWEST_FIRST_SORT}/1:4/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/AK${NEWEST_FIRST_SORT}/1:4/json`,
     );
     expect(pages.map((page) => page.nextOffset)).toEqual([3, 6, undefined, undefined, undefined]);
     expect(pages.map((page) => page.items.length)).toEqual([3, 3, 1, 0, 0]);
-    // The walk returns every record once, in the order one larger read returns them.
     expect(
       docsOf(
         pages.flatMap((page) => page.items),
@@ -3238,24 +3459,21 @@ describe('DmapService TRI paging', () => {
     );
 
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_facility/state_abbr/equals/AK${joinPath}/and/reporting_year/equals/2024${NEWEST_FIRST_SORT}/2:4/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/state_abbr/equals/AK/and/reporting_year/equals/2024${NEWEST_FIRST_SORT}/2:4/json`,
     ]);
-    // 2024 forms by submission number: …469734, …523639, …523641, …523654.
     expect(docsOf(page.items, AK_TABLES)).toEqual(['1324222523639', '1324222523641']);
     expect(page.nextOffset).toBe(3);
   });
 
-  it('getTriReleases pages a facility newest first and reads the breakdown for the page only', async () => {
+  it('getTriReleases pages a facility newest first in one request per page', async () => {
     const forms = Array.from({ length: 7 }, (_, n) =>
-      triForm(`D${n}`, '47635RCKPR2791N', `Chemical ${n}`, 2020 + n),
+      triForm(`D${n}`, '47635RCKPR2791N', `Chemical ${n}`, 2020 + n, {
+        air_total_release: n,
+        stack_release_na: '0',
+        total_on_site_release: n,
+      }),
     );
-    const tables = {
-      'tri.tri_reporting_form': forms,
-      'tri.tri_release_qty': forms.map((form, n) =>
-        qtyRow(form.doc_ctrl_num, 'AIR STACK', n, '0', null),
-      ),
-    };
-    const urls = stubFakeDmap(tables);
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': forms });
     const service = makeService();
 
     const first = await service.getTriReleases(
@@ -3272,27 +3490,23 @@ describe('DmapService TRI paging', () => {
     );
 
     expect(first.items.map((r) => r.reportingYear)).toEqual([2026, 2025, 2024, 2023, 2022]);
+    expect(first.items.map((r) => r.releasesToAirInLbs)).toEqual([6, 5, 4, 3, 2]);
     expect(first.nextOffset).toBe(5);
     expect(second.items.map((r) => r.reportingYear)).toEqual([2021, 2020]);
     expect(second).not.toHaveProperty('nextOffset');
     expect(pastEnd).toEqual({ items: [] });
-    const formUrls = urls.filter((url) => url.includes('/tri.tri_reporting_form/'));
-    expect(formUrls.map(rangeOf)).toEqual(['1:6', '6:11', '8:13']);
-    expect(formUrls[0]).toContain(`${NEWEST_FIRST_SORT}/1:6/json`);
-    // The sixth row only proves more follow; its breakdown is never requested.
-    expect(breakdownUrlsOf(urls).map(docInFilter)).toEqual([
-      ['D6', 'D5', 'D4', 'D3', 'D2'],
-      ['D1', 'D0'],
-    ]);
+    expect(urls).toHaveLength(3);
+    expect(urls.map(rangeOf)).toEqual(['1:6', '6:11', '8:13']);
+    expect(urls[0]).toContain(`${NEWEST_FIRST_SORT}/1:6/json`);
   });
 
   it('getTriReleases sorts a single-year lookup on the submission number too', async () => {
-    const urls = stubFakeDmap({ 'tri.tri_reporting_form': [], 'tri.tri_release_qty': [] });
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': [] });
 
     await makeService().getTriReleases({ facilityId: 'FAC', year: 2022 }, createMockContext());
 
     expect(urls).toEqual([
-      `https://data.epa.gov/dmapservice/tri.tri_reporting_form/tri_facility_id/equals/FAC/and/reporting_year/equals/2022${NEWEST_FIRST_SORT}/1:26/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/tri_facility_id/equals/FAC/and/reporting_year/equals/2022${NEWEST_FIRST_SORT}/1:26/json`,
     ]);
   });
 
@@ -3310,7 +3524,7 @@ describe('DmapService TRI paging', () => {
   ];
 
   it('continues a punctuated filter from the next upstream position, past the rows it dropped', async () => {
-    const urls = stubFakeDmap({ 'tri.tri_reporting_form': ciForms(), 'tri.tri_release_qty': [] });
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': ciForms() });
     const service = makeService();
     const lookup = (offset: number) =>
       service.getTriReleases(
@@ -3328,12 +3542,7 @@ describe('DmapService TRI paging', () => {
       ['C.I. Green'],
     ]);
     expect([first.nextOffset, second.nextOffset, third.nextOffset]).toEqual([150, 151, undefined]);
-    expect(urls.filter((url) => url.includes('/tri.tri_reporting_form/')).map(rangeOf)).toEqual([
-      '1:100',
-      '101:200',
-      '151:250',
-      '152:251',
-    ]);
+    expect(urls.map(rangeOf)).toEqual(['1:100', '101:200', '151:250', '152:251']);
   });
 
   it('a punctuated walk cut short by its page limit returns where it stopped, with the notice', async () => {
@@ -3343,7 +3552,7 @@ describe('DmapService TRI paging', () => {
       ),
       triForm('D400', BOEING, 'C.I. Blue', 2023),
     ];
-    stubFakeDmap({ 'tri.tri_reporting_form': forms, 'tri.tri_release_qty': [] });
+    stubFakeDmap({ 'tri.tri_form_r_ez': forms });
     const ctx = createMockContext();
 
     const page = await makeService().getTriReleases(
@@ -3362,7 +3571,7 @@ describe('DmapService TRI paging', () => {
     const forms = Array.from({ length: 600 }, (_, n) =>
       triForm(`D${String(n).padStart(3, '0')}`, BOEING, `C.I. Dye ${n}`, 2023),
     );
-    const urls = stubFakeDmap({ 'tri.tri_reporting_form': forms, 'tri.tri_release_qty': [] });
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': forms });
     const ctx = createMockContext();
 
     const page = await makeService().getTriReleases(
@@ -3372,9 +3581,7 @@ describe('DmapService TRI paging', () => {
 
     expect(page.items).toHaveLength(500);
     expect(page.nextOffset).toBe(500);
-    expect(urls.filter((url) => url.includes('/tri.tri_reporting_form/')).map(rangeOf)).toEqual([
-      '1:501',
-    ]);
+    expect(urls.map(rangeOf)).toEqual(['1:501']);
     expect(getEnrichment(ctx)).toEqual({});
   });
 });
@@ -3384,10 +3591,11 @@ describe('DmapService TRI release totals and facility identifiers', () => {
     vi.restoreAllMocks();
   });
 
-  it('names the one-time quantity oneTimeReleaseInLbs and sums the present media into an on-site total', async () => {
+  it('returns EPA on-site, off-site, combined totals, media, and one-time quantity on getTriReleases', async () => {
     stubFakeDmap({
-      'tri.tri_reporting_form': [{ ...ROCKPORT_BARIUM_FORM, one_time_release_qty: 12 }],
-      'tri.tri_release_qty': ROCKPORT_BARIUM_RELEASE_QTY,
+      'tri.tri_form_r_ez': [
+        { ...ROCKPORT_BARIUM_FORM, one_time_release_qty: 12, one_time_release_qty_na: '0' },
+      ],
     });
 
     const { items } = await makeService().getTriReleases(
@@ -3405,79 +3613,42 @@ describe('DmapService TRI release totals and facility identifiers', () => {
         releasesToAirInLbs: 552,
         releasesToWaterInLbs: 1100,
         releasesToLandInLbs: 955005,
-        // 552 + 1,100 + 955,005; the one-time quantity is already inside these.
         totalOnSiteReleasesInLbs: 956657,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 956657,
       },
     ]);
-    expect(items[0]).not.toHaveProperty('totalReleasesInLbs');
   });
 
-  it('sums a gram-reported form after converting each medium, rounded like the media', async () => {
-    stubFakeDmap({
-      'tri.tri_reporting_form': DIOXIN_FACILITY_FORMS,
-      'tri.tri_release_qty': DIOXIN_FACILITY_RELEASE_QTY,
-    });
-
-    const { items } = await makeService().getTriReleases(
-      { facilityId: '96020CLLNS500MA', year: 2022 },
-      createMockContext(),
-    );
-    const dioxin = items.find((r) => r.reportedUnit === 'grams');
-
-    expect(dioxin).toMatchObject({
-      oneTimeReleaseInLbs: 0.0044092452437,
-      releasesToAirInLbs: 0.000162952476471,
-      releasesToLandInLbs: 1.28066528103e-6,
-      // 0.000162952476471 + 0.00000128066528103, to 12 significant digits.
-      totalOnSiteReleasesInLbs: 0.000164233141752,
-    });
-    expect(items.find((r) => r.chemicalName === 'Lead compounds')).toMatchObject({
-      totalOnSiteReleasesInLbs: 28.51,
-    });
-  });
-
-  it('carries no on-site total when no medium has a hard quantity', async () => {
-    stubFakeDmap({
-      'tri.tri_reporting_form': [triForm('D-NA', '47635RCKPR2791N', 'Mercury', 2022)],
-      'tri.tri_release_qty': [
-        qtyRow('D-NA', 'SI 5.5.3A', null, '1', null),
-        qtyRow('D-NA', 'SI 5.5.3B', null, '0', '2'),
-      ],
-    });
-
-    const { items } = await makeService().getTriReleases(
-      { facilityId: '47635RCKPR2791N' },
-      createMockContext(),
-    );
-
-    expect(items).toEqual([
-      { facilityId: '47635RCKPR2791N', chemicalName: 'Mercury', reportingYear: 2022 },
-    ]);
-  });
-
-  it('returns the Registry ID and parent company from the search rows, with no added request', async () => {
+  it('returns Registry ID, parent company, and EPA totals by default on searchTriReleases in 1 request', async () => {
     const urls = stubFakeDmap({
-      'tri.tri_facility': [
-        {
-          ...triFacility('9867WSNRWD1981S', 'WOODLAND USNR LLC', 'WA', 'COWLITZ'),
-          epa_registry_id: '110070322017',
-          standardized_parent_company: 'WOOD TECHNOLOGIES INTERNATIONAL',
-        },
-        {
-          ...triFacility('98421STMPS', 'NO PARENT PLANT', 'WA', 'PIERCE'),
+      'tri.tri_form_r_ez': [
+        triSearchRow(
+          'D1',
+          '9867WSNRWD1981S',
+          'WOODLAND USNR LLC',
+          'WA',
+          'COWLITZ',
+          'Chromium',
+          2022,
+          {
+            epa_registry_id: '110070322017',
+            standardized_parent_company: 'WOOD TECHNOLOGIES INTERNATIONAL',
+            air_total_release: 4,
+            stack_release_na: '0',
+            total_on_site_release: 4,
+            total_off_site_release: 10,
+            total_on_off_site_release: 14,
+          },
+        ),
+        triSearchRow('D2', '98421STMPS', 'NO PARENT PLANT', 'WA', 'PIERCE', 'Lead', 2022, {
           epa_registry_id: '110000460402',
           standardized_parent_company: 'NA',
-        },
-        {
-          ...triFacility('98001OLDPL', 'UNREGISTERED PLANT', 'WA', 'KING'),
+        }),
+        triSearchRow('D3', '98001OLDPL', 'UNREGISTERED PLANT', 'WA', 'KING', 'Zinc', 2022, {
           epa_registry_id: null,
           standardized_parent_company: null,
-        },
-      ],
-      'tri.tri_reporting_form': [
-        triForm('D1', '9867WSNRWD1981S', 'Chromium', 2022),
-        triForm('D2', '98421STMPS', 'Lead', 2022),
-        triForm('D3', '98001OLDPL', 'Zinc', 2022),
+        }),
       ],
     });
 
@@ -3496,6 +3667,9 @@ describe('DmapService TRI release totals and facility identifiers', () => {
         parentCompany: 'WOOD TECHNOLOGIES INTERNATIONAL',
         chemicalName: 'Chromium',
         reportingYear: 2022,
+        totalOnSiteReleasesInLbs: 4,
+        offSiteReleasesInLbs: 10,
+        totalReleasesInLbs: 14,
       },
       {
         facilityId: '98421STMPS',
@@ -3515,12 +3689,8 @@ describe('DmapService TRI release totals and facility identifiers', () => {
     ]);
   });
 
-  it('a search without the breakdown carries no on-site total', async () => {
-    stubFakeDmap({
-      'tri.tri_facility': [triFacility('47635RCKPR2791N', 'ROCKPORT PLANT', 'IN', 'SPENCER')],
-      'tri.tri_reporting_form': [ROCKPORT_BARIUM_FORM],
-      'tri.tri_release_qty': ROCKPORT_BARIUM_RELEASE_QTY,
-    });
+  it('a search without breakdown carries EPA totals by default and adds media only with breakdown', async () => {
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': [ROCKPORT_BARIUM_FORM] });
     const service = makeService();
 
     const without = await service.searchTriReleases({ state: 'IN' }, createMockContext());
@@ -3529,113 +3699,121 @@ describe('DmapService TRI release totals and facility identifiers', () => {
       createMockContext(),
     );
 
-    expect(without.items[0]).not.toHaveProperty('totalOnSiteReleasesInLbs');
-    expect(withBreakdown.items[0]).toMatchObject({ totalOnSiteReleasesInLbs: 956657 });
+    expect(urls).toHaveLength(2);
+    expect(without.items[0]).toMatchObject({
+      totalOnSiteReleasesInLbs: 956657,
+      offSiteReleasesInLbs: 0,
+      totalReleasesInLbs: 956657,
+    });
+    expect(without.items[0]).not.toHaveProperty('releasesToAirInLbs');
+    expect(withBreakdown.items[0]).toMatchObject({
+      releasesToAirInLbs: 552,
+      releasesToWaterInLbs: 1100,
+      releasesToLandInLbs: 955005,
+      totalOnSiteReleasesInLbs: 956657,
+    });
   });
 });
 
 const BOEING = '98108THBNG7500E';
 
 /**
- * The Boeing Field facility (98108THBNG7500E) as DMAP held it on 2026-10-16: 375 reporting forms,
- * 1997–2024, each with a 13-digit doc_ctrl_num. The first and last forms and their release rows
- * are live captures; the forms between are synthetic, each with one AIR STACK row carrying its
- * index, so every chunk's rows are traceable in the merged result.
+ * The Boeing Field facility (98108THBNG7500E) in tri.tri_form_r_ez shape: 375 filings by default.
  */
 function boeingTables(count = 375): Record<string, DmapRow[]> {
-  const middle = Array.from({ length: count - 2 }, (_, n) => ({
-    ...triForm(`13980${String(n + 1).padStart(8, '0')}`, BOEING, `Chemical ${n + 1}`, 2005),
-  }));
+  const middle = Array.from({ length: count - 2 }, (_, n) =>
+    triSearchRow(
+      `13980${String(n + 1).padStart(8, '0')}`,
+      BOEING,
+      'BOEING FIELD',
+      'WA',
+      'KING',
+      `Chemical ${n + 1}`,
+      2005,
+      {
+        air_total_release: n + 1,
+        stack_release_na: '0',
+        total_on_site_release: n + 1,
+        total_off_site_release: 0,
+        total_on_off_site_release: n + 1,
+      },
+    ),
+  );
   const forms = [
-    triForm('1397110322979', BOEING, 'Toluene', 1997),
+    triSearchRow('1397110322979', BOEING, 'BOEING FIELD', 'WA', 'KING', 'Toluene', 1997, {
+      air_total_release: 0,
+      stack_release_na: '0',
+      fugitive_release_na: '0',
+      fugitive_release_range_code: '3',
+      water_total_release: 0,
+      water_release_na_1: '1',
+      uninj_i_release_na: '1',
+      total_on_site_release: 0,
+      total_off_site_release: 0,
+      total_on_off_site_release: 0,
+    }),
     ...middle,
-    triForm('1324222981425', BOEING, 'Naphthalene', 2024),
+    triSearchRow('1324222981425', BOEING, 'BOEING FIELD', 'WA', 'KING', 'Naphthalene', 2024, {
+      air_total_release: 18.81,
+      fugitive_release_na: '0',
+      stack_release_na: '0',
+      water_total_release: 0,
+      water_release_na_1: '0',
+      sub_surf_imp_release_na: '1',
+      uninj_i_release_na: '1',
+      total_on_site_release: 18.81,
+      total_off_site_release: 0,
+      total_on_off_site_release: 18.81,
+    }),
   ];
-  const liveQty = [
-    ['1397110322979', 'AIR FUG', null, '0', '3'],
-    ['1397110322979', 'AIR STACK', 0, '0', null],
-    ['1397110322979', 'UNINJ I', null, '1', null],
-    ['1397110322979', 'WATER', null, '0', null],
-    ['1324222981425', 'UNINJ I', null, '1', null],
-    ['1324222981425', 'AIR FUG', 18.67, '0', null],
-    ['1324222981425', 'AIR STACK', 0.14, '0', null],
-    ['1324222981425', 'SI 5.5.3A', null, '1', null],
-    ['1324222981425', 'WATER', 0, '0', null],
-  ].map(([doc, medium, total, na, range]) => ({
-    doc_ctrl_num: doc,
-    environmental_medium: medium,
-    total_release: total,
-    release_na: na,
-    release_range_code: range,
-  }));
-  return {
-    'tri.tri_reporting_form': forms,
-    'tri.tri_release_qty': [
-      ...liveQty,
-      ...middle.map((form, n) => qtyRow(form.doc_ctrl_num, 'AIR STACK', n + 1)),
-    ],
-  };
+  return { 'tri.tri_form_r_ez': forms };
 }
 
-/** The doc_ctrl_nums a `tri.tri_release_qty` URL asks for through its `doc_ctrl_num/in` filter. */
-function docInFilter(url: string): string[] {
-  const match = /\/doc_ctrl_num\/in\/([^/]+)\//.exec(url);
-  return match ? decodeURIComponent(match[1]!).split(',') : [];
-}
-
-const breakdownUrlsOf = (urls: string[]) => urls.filter((u) => u.includes('/tri.tri_release_qty/'));
-
-describe('DmapService TRI release breakdown under the request-line limit', () => {
+describe('DmapService TRI single-request facility and search pages', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
-  it('splits a 375-form facility into breakdown requests under 4,094 bytes and merges every row', async () => {
-    const tables = boeingTables();
-    const urls = stubFakeDmap(tables);
+  it('serves a 375-form or 699-form facility with breakdown in a single upstream request', async () => {
+    for (const count of [375, 699]) {
+      vi.restoreAllMocks();
+      const urls = stubFakeDmap(boeingTables(count));
 
-    const { items: releases } = await makeService().getTriReleases(
-      { facilityId: BOEING, limit: 500 },
-      createMockContext(),
-    );
+      const { items: releases } = await makeService().getTriReleases(
+        { facilityId: BOEING, limit: count },
+        createMockContext(),
+      );
 
-    const breakdownUrls = breakdownUrlsOf(urls);
-    expect(breakdownUrls.length).toBeGreaterThan(1);
-    for (const url of breakdownUrls) {
-      expect(requestLine(url).length).toBeLessThan(4094);
-      expect(url).toMatch(new RegExp(`/1:${docInFilter(url).length * 30}/json$`));
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toContain('/tri.tri_form_r_ez/');
+      expect(releases).toHaveLength(count);
+      expect(releases[0]).toEqual({
+        facilityId: BOEING,
+        chemicalName: 'Naphthalene',
+        reportingYear: 2024,
+        releasesToAirInLbs: 18.81,
+        releasesToWaterInLbs: 0,
+        totalOnSiteReleasesInLbs: 18.81,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 18.81,
+      });
+      expect(releases.at(-1)).toEqual({
+        facilityId: BOEING,
+        chemicalName: 'Toluene',
+        reportingYear: 1997,
+        releasesToAirInLbs: 0,
+        totalOnSiteReleasesInLbs: 0,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 0,
+        includesRangeEstimate: true,
+      });
     }
-    const requested = breakdownUrls.flatMap(docInFilter);
-    const allDocs = tables['tri.tri_reporting_form']!.map((f) => f.doc_ctrl_num as string);
-    expect(requested.toSorted()).toEqual(allDocs.toSorted());
-
-    expect(releases).toHaveLength(375);
-    // Live 1997 form: hard AIR STACK zero; range-coded AIR FUG and null WATER add nothing.
-    expect(releases.at(-1)).toEqual({
-      facilityId: BOEING,
-      chemicalName: 'Toluene',
-      reportingYear: 1997,
-      releasesToAirInLbs: 0,
-      totalOnSiteReleasesInLbs: 0,
-    });
-    // Live 2024 form sorts first; the older form remains in a later breakdown chunk.
-    expect(releases[0]).toEqual({
-      facilityId: BOEING,
-      chemicalName: 'Naphthalene',
-      reportingYear: 2024,
-      releasesToAirInLbs: 18.81,
-      releasesToWaterInLbs: 0,
-      totalOnSiteReleasesInLbs: 18.81,
-    });
-    expect(releases.slice(1, -1).map((r) => r.releasesToAirInLbs)).toEqual(
-      Array.from({ length: 373 }, (_, n) => n + 1),
-    );
   });
 
   it('epa_tri_get_facility_releases returns a many-form facility with its breakdown on both surfaces', async () => {
     initDmapService({} as AppConfig, {} as StorageService);
-    stubFakeDmap(boeingTables());
+    const urls = stubFakeDmap(boeingTables());
 
     const call = await runToolContract(triGetFacilityReleasesTool, {
       facility_id: BOEING,
@@ -3643,6 +3821,7 @@ describe('DmapService TRI release breakdown under the request-line limit', () =>
     });
 
     expect(call.isError).toBeFalsy();
+    expect(urls).toHaveLength(1);
     const structured = call.structuredContent as { releases: Array<Record<string, unknown>> };
     expect(structured.releases).toHaveLength(375);
     expect(structured.releases[0]).toEqual({
@@ -3652,104 +3831,37 @@ describe('DmapService TRI release breakdown under the request-line limit', () =>
       releasesToAirInLbs: 18.81,
       releasesToWaterInLbs: 0,
       totalOnSiteReleasesInLbs: 18.81,
+      offSiteReleasesInLbs: 0,
+      totalReleasesInLbs: 18.81,
     });
     const text = textOf(call.content);
     expect(text).toContain('**Total On-Site Releases:** 18.81 lbs');
+    expect(text).toContain('**Off-Site Releases:** 0 lbs');
+    expect(text).toContain('**Total Releases:** 18.81 lbs');
     expect(text).toContain('**Records:** 375');
     const naphthalene = text.split('\n### ').find((s) => s.startsWith('Naphthalene (2024)'));
     expect(naphthalene).toContain('**Air Releases:** 18.81 lbs');
     expect(naphthalene).toContain('**Water Releases:** 0 lbs');
   });
 
-  it('fetches the chunks concurrently, at most three at a time', async () => {
-    // 40-character submission numbers (live ones are 13) force more chunks than the pool holds.
-    const forms = Array.from({ length: 500 }, (_, n) =>
-      triForm(`D${String(n).padStart(39, '0')}`, BOEING, `Chemical ${n}`, 2010),
-    );
-    const releaseQty = forms.map((form, n) => qtyRow(form.doc_ctrl_num, 'AIR STACK', n + 1));
-    let inFlight = 0;
-    let peak = 0;
-    const urls = stubFakeDmap(
-      { 'tri.tri_reporting_form': forms, 'tri.tri_release_qty': releaseQty },
-      async (url) => {
-        if (!url.includes('/tri.tri_release_qty/')) return;
-        inFlight += 1;
-        peak = Math.max(peak, inFlight);
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        inFlight -= 1;
-      },
-    );
-
-    const { items: releases } = await makeService().getTriReleases(
-      { facilityId: BOEING, limit: 500 },
-      createMockContext(),
-    );
-
-    const breakdownUrls = breakdownUrlsOf(urls);
-    expect(breakdownUrls.length).toBeGreaterThan(3);
-    expect(breakdownUrls.flatMap(docInFilter)).toHaveLength(500);
-    expect(peak).toBe(3);
-    // Every chunk's rows merge onto their own submission, the last chunk's included.
-    expect(releases.map((r) => r.releasesToAirInLbs)).toEqual(
-      Array.from({ length: 500 }, (_, n) => n + 1),
-    );
-  });
-
-  it('a 200-record search with the breakdown stays in one request under the limit', async () => {
-    const facilities = [triFacility(BOEING, 'BOEING FIELD', 'WA', 'KING')];
-    const forms = boeingTables(200)['tri.tri_reporting_form']!;
-    const urls = stubFakeDmap({
-      'tri.tri_facility': facilities,
-      'tri.tri_reporting_form': forms,
-      'tri.tri_release_qty': boeingTables(200)['tri.tri_release_qty']!,
-    });
+  it('a 200-record search with the breakdown stays in 1 upstream request', async () => {
+    const urls = stubFakeDmap(boeingTables(200));
 
     const { items: releases } = await makeService().searchTriReleases(
       { state: 'WA', limit: 200, includeReleaseBreakdown: true },
       createMockContext(),
     );
 
+    expect(urls).toHaveLength(1);
     expect(releases).toHaveLength(200);
     expect(releases[0]).toMatchObject({ chemicalName: 'Naphthalene', releasesToAirInLbs: 18.81 });
-    const breakdownUrls = breakdownUrlsOf(urls);
-    expect(breakdownUrls).toHaveLength(1);
-    expect(requestLine(breakdownUrls[0]!).length).toBeLessThan(4094);
-    expect(docInFilter(breakdownUrls[0]!)).toHaveLength(200);
   });
 
-  it.each([
-    // The TRI tools' 699-record cap: three 233-submission chunks, one wave of three.
-    [699, [233, 233, 233]],
-    // One more submission needs a fourth chunk, a second wave.
-    [700, [233, 233, 233, 1]],
-  ])(
-    'a %s-filing page splits its 13-digit submissions into chunks of %j',
-    async (count, chunks) => {
-      const tables = boeingTables(count);
-      const urls = stubFakeDmap(tables);
-
-      const { items: releases } = await makeService().getTriReleases(
-        { facilityId: BOEING, limit: count },
-        createMockContext(),
-      );
-
-      expect(releases).toHaveLength(count);
-      const breakdownUrls = breakdownUrlsOf(urls);
-      expect(breakdownUrls.map((url) => docInFilter(url).length)).toEqual(chunks);
-      for (const url of breakdownUrls) {
-        expect(Buffer.byteLength(requestLine(url))).toBeLessThanOrEqual(3800);
-      }
-      expect(breakdownUrls.flatMap(docInFilter).toSorted()).toEqual(
-        tables['tri.tri_reporting_form']!.map((f) => f.doc_ctrl_num as string).toSorted(),
-      );
-    },
-  );
-
-  it('retries a chunk that fails transiently and still merges its rows', async () => {
+  it('retries a transient 503 on tri.tri_form_r_ez and returns the rows', async () => {
     vi.useFakeTimers();
     let failed = false;
-    const urls = stubFakeDmap(boeingTables(), async (url) => {
-      if (!failed && url.includes('/tri.tri_release_qty/') && url.includes('1324222981425')) {
+    const urls = stubFakeDmap(boeingTables(), async () => {
+      if (!failed) {
         failed = true;
         return new Response('upstream busy', { status: 503 });
       }
@@ -3760,16 +3872,13 @@ describe('DmapService TRI release breakdown under the request-line limit', () =>
     await vi.runAllTimersAsync();
     const { items: releases } = await pending;
 
-    const lastChunkRequests = breakdownUrlsOf(urls).filter((u) => u.includes('1324222981425'));
-    expect(lastChunkRequests).toHaveLength(2);
+    expect(urls).toHaveLength(2);
     expect(releases[0]).toMatchObject({ releasesToAirInLbs: 18.81 });
   });
 
-  it('settles a hung chunk as a Timeout under the 60-second client timeout', async () => {
+  it('settles a hung TRI lookup as a Timeout under the 60-second client timeout', async () => {
     vi.useFakeTimers();
-    stubFakeDmap(boeingTables(), (url, signal) =>
-      url.includes('/tri.tri_release_qty/') ? hang(signal) : Promise.resolve(),
-    );
+    stubFakeDmap(boeingTables(), (_url, signal) => hang(signal));
 
     let settled: unknown;
     const pending = makeService()
@@ -3815,12 +3924,9 @@ describe('DmapService TRI release breakdown under the request-line limit', () =>
     expect(text).toContain('Narrow it with year or chemical_name, or call again later.');
   });
 
-  it('rejects with the cancellation when the caller aborts during the breakdown', async () => {
+  it('rejects with the cancellation when the caller aborts mid-request', async () => {
     const controller = new AbortController();
-    const abort = abortWhileInFlight(controller);
-    stubFakeDmap(boeingTables(), (url, signal) =>
-      url.includes('/tri.tri_release_qty/') ? abort(url, signal) : Promise.resolve(),
-    );
+    stubFakeDmap(boeingTables(), abortWhileInFlight(controller));
 
     const call = makeService().getTriReleases(
       { facilityId: BOEING },
@@ -3849,31 +3955,102 @@ describe('DmapService TRI release breakdown under the request-line limit', () =>
 });
 
 /**
- * Reporting forms whose chemical names (live TRI names, tri.tri_chem_info 2026-10-16) carry the
- * characters DMAP cannot take in a path: commas, an apostrophe, brackets, Greek letters.
+ * tri.tri_form_r_ez rows whose chemical names (live TRI names, tri.tri_chem_info 2026-10-16) carry
+ * the characters DMAP cannot take in a path: commas, an apostrophe, brackets, Greek letters.
  */
 const PUNCTUATED_TABLES = {
-  'tri.tri_facility': [
-    triFacility('77001HSTNP100MA', 'HOUSTON PLANT', 'TX', 'HARRIS'),
-    triFacility('20743PRNCG1500W', 'PRINCE GEORGES PLANT', 'MD', "PRINCE GEORGE'S"),
-    triFacility('20744VRNTB2200W', 'VARIANT PLANT', 'MD', 'PRINCE GEORGE S'),
+  'tri.tri_form_r_ez': [
+    triSearchRow(
+      '1322220000001',
+      '77001HSTNP100MA',
+      'HOUSTON PLANT',
+      'TX',
+      'HARRIS',
+      '1,1,1-Trichloroethane',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000002',
+      '77001HSTNP100MA',
+      'HOUSTON PLANT',
+      'TX',
+      'HARRIS',
+      '1,2,4-Trimethylbenzene',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000003',
+      '77001HSTNP100MA',
+      'HOUSTON PLANT',
+      'TX',
+      'HARRIS',
+      '1,3-Butadiene',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000004',
+      '77001HSTNP100MA',
+      'HOUSTON PLANT',
+      'TX',
+      'HARRIS',
+      "Michler's ketone",
+      2022,
+    ),
+    triSearchRow(
+      '1322220000005',
+      '77001HSTNP100MA',
+      'HOUSTON PLANT',
+      'TX',
+      'HARRIS',
+      'Benzo[g,h,i]perylene',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000006',
+      '77001HSTNP100MA',
+      'HOUSTON PLANT',
+      'TX',
+      'HARRIS',
+      'Thiols, C4-10, γ-ω-perfluoro',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000007',
+      '20743PRNCG1500W',
+      'PRINCE GEORGES PLANT',
+      'MD',
+      "PRINCE GEORGE'S",
+      'Lead',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000008',
+      '20744VRNTB2200W',
+      'VARIANT PLANT',
+      'MD',
+      'PRINCE GEORGE S',
+      'Lead',
+      2022,
+    ),
+    triSearchRow(
+      '1322220000009',
+      '20745OTHR00000W',
+      'OTHER PLANT',
+      'MD',
+      'PRINCE WILLIAM',
+      'Lead',
+      2022,
+    ),
   ],
-  'tri.tri_reporting_form': [
-    triForm('1322220000001', '77001HSTNP100MA', '1,1,1-Trichloroethane', 2022),
-    triForm('1322220000002', '77001HSTNP100MA', '1,2,4-Trimethylbenzene', 2022),
-    triForm('1322220000003', '77001HSTNP100MA', '1,3-Butadiene', 2022),
-    triForm('1322220000004', '77001HSTNP100MA', "Michler's ketone", 2022),
-    triForm('1322220000005', '77001HSTNP100MA', 'Benzo[g,h,i]perylene', 2022),
-    triForm('1322220000006', '77001HSTNP100MA', 'Thiols, C4-10, γ-ω-perfluoro', 2022),
-    triForm('1322220000007', '20743PRNCG1500W', 'Lead', 2022),
-    triForm('1322220000008', '20744VRNTB2200W', 'Lead', 2022),
-  ],
-  'tri.tri_release_qty': [],
 };
 
 /** The notice a wildcarded text filter carries when its page limit ends the walk short. */
 const WILDCARD_CAP_NOTICE = (text: string, rowsRead: number, kept: number) =>
   `"${text}" was searched with a one-character wildcard in place of punctuation, and the first ${rowsRead.toLocaleString('en-US')} rows matching the wildcard held ${kept} ${kept === 1 ? 'match' : 'matches'} spelled as given, so more may exist past them. Narrow the search with other filters or more of the text.`;
+
+/** The notice a place-variant probe carries when its page limit ends the walk short. */
+const PLACE_CAP_NOTICE = (text: string, rowsRead: number, kept: number) =>
+  `"${text}" was searched by a distinctive word to match spelling variants, and the first ${rowsRead.toLocaleString('en-US')} rows matching its distinctive word held ${kept} ${kept === 1 ? 'match' : 'matches'}, so more may exist past them. Continue from nextOffset or narrow the search with other filters.`;
 
 /** A sems.envirofacts_site row. */
 function semsSite(id: string, city: string, state = 'ID'): DmapRow {
@@ -3917,11 +4094,11 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
 
       expect(chemicalsOf(releases)).toEqual([chemical]);
       expect(urls[0]).toContain(`/cas_chem_name/contains/${sent}/`);
-      expect(urls.filter((u) => u.includes('/tri.tri_reporting_form/'))).toHaveLength(1);
+      expect(urls.filter((u) => u.includes('/tri.tri_form_r_ez/'))).toHaveLength(1);
     },
   );
 
-  it('keeps only the county spelled as given, dropping a wildcard near-match', async () => {
+  it('matches county spelling variants and drops unrelated counties sharing the probe word', async () => {
     const urls = stubFakeDmap(PUNCTUATED_TABLES);
 
     const { items: releases } = await makeService().searchTriReleases(
@@ -3929,8 +4106,8 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
       createMockContext(),
     );
 
-    expect(releases.map((r) => r.countyName)).toEqual(["PRINCE GEORGE'S"]);
-    expect(urls[0]).toContain('/county_name/contains/PRINCE%20GEORGE_S/');
+    expect(releases.map((r) => r.countyName)).toEqual(["PRINCE GEORGE'S", 'PRINCE GEORGE S']);
+    expect(urls[0]).toContain('/county_name/contains/PRINCE/');
   });
 
   it('epa_tri_search_releases carries an apostrophe search on both surfaces', async () => {
@@ -3949,13 +4126,11 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     expect(text).toContain("### Michler's ketone — HOUSTON PLANT (77001HSTNP100MA) (2022)");
   });
 
-  it('reads the next page when the exact match drops near-variants from a full page', async () => {
-    // Superfund city names carry spelling variants: SEMS lists both COEUR D'ALENE and COEUR D ALENE.
-    // Exact matches carry X ids, which sort after the V near-variants in site ID order.
+  it('reads the next page when the place check drops non-matching rows from a full page', async () => {
     const sites = [
-      ...Array.from({ length: 99 }, (_, n) => semsSite(`V${n}`, 'COEUR D ALENE')),
+      ...Array.from({ length: 99 }, (_, n) => semsSite(`V${n}`, 'COEUR LAKE')),
       semsSite('X1', "COEUR D'ALENE"),
-      semsSite('X2', "COEUR D'ALENE"),
+      semsSite('X2', 'COEUR D ALENE'),
       semsSite('X3', "COEUR D'ALENE"),
     ];
     const urls = stubFakeDmap({ 'sems.envirofacts_site': sites });
@@ -3968,12 +4143,12 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     expect(result.items.map((s) => s.siteId)).toEqual(['X1', 'X2']);
     expect(result.nextOffset).toBe(101);
     expect(urls.map((u) => /\/(\d+:\d+)\/json$/.exec(u)?.[1])).toEqual(['1:100', '101:200']);
-    expect(urls[0]).toContain('/city_name/contains/Coeur%20d_Alene/');
+    expect(urls[0]).toContain('/city_name/contains/Coeur/');
   });
 
-  it('reads at most three pages of near-variants, says more matches may exist, and continues after them', async () => {
+  it('reads at most three pages of non-matches, says more matches may exist, and continues after them', async () => {
     const sites = [
-      ...Array.from({ length: 300 }, (_, n) => semsSite(`V${n}`, 'COEUR D ALENE')),
+      ...Array.from({ length: 300 }, (_, n) => semsSite(`V${n}`, 'COEUR LAKE')),
       semsSite('X1', "COEUR D'ALENE"),
     ];
     const urls = stubFakeDmap({ 'sems.envirofacts_site': sites });
@@ -3986,12 +4161,12 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
 
     expect(result).toEqual({ items: [], nextOffset: 300 });
     expect(urls).toHaveLength(3);
-    expect(getEnrichment(ctx)).toEqual({ notice: WILDCARD_CAP_NOTICE("Coeur d'Alene", 300, 0) });
+    expect(getEnrichment(ctx)).toEqual({ notice: PLACE_CAP_NOTICE("Coeur d'Alene", 300, 0) });
   });
 
-  it('adds no notice when DMAP runs out of wildcard rows before the page limit', async () => {
+  it('adds no notice when DMAP runs out of candidate rows before the page limit', async () => {
     const sites = [
-      ...Array.from({ length: 150 }, (_, n) => semsSite(`V${n}`, 'COEUR D ALENE')),
+      ...Array.from({ length: 150 }, (_, n) => semsSite(`V${n}`, 'COEUR LAKE')),
       semsSite('X1', "COEUR D'ALENE"),
     ];
     stubFakeDmap({ 'sems.envirofacts_site': sites });
@@ -4006,10 +4181,10 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     expect(getEnrichment(ctx)).not.toHaveProperty('notice');
   });
 
-  it('adds no notice when the exact matches fill the limit within the page limit', async () => {
+  it('adds no notice when the matches fill the limit within the page limit', async () => {
     // limit 1 reads one match past it, so X2 must also sit within the third page.
     const sites = [
-      ...Array.from({ length: 298 }, (_, n) => semsSite(`V${n}`, 'COEUR D ALENE')),
+      ...Array.from({ length: 298 }, (_, n) => semsSite(`V${n}`, 'COEUR LAKE')),
       semsSite('X1', "COEUR D'ALENE"),
       semsSite('X2', "COEUR D'ALENE"),
     ];
@@ -4030,19 +4205,38 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
   it('epa_tri_search_releases discloses a wildcard walk cut short, beside the records it found', async () => {
     initDmapService({} as AppConfig, {} as StorageService);
     // Live 2026-10-16: TX "C.I." reads three pages of C_I_ wildcard rows and keeps 3 records.
-    const facilities = [triFacility('77001HSTNP100MA', 'HOUSTON PLANT', 'TX', 'HARRIS')];
     const forms = [
-      triForm('1322220000001', '77001HSTNP100MA', 'C.I. Food Red 15', 2024),
-      ...Array.from({ length: 300 }, (_, n) =>
-        triForm(`13222201${String(n).padStart(5, '0')}`, '77001HSTNP100MA', 'CHIC SOLVENT', 2023),
+      triSearchRow(
+        '1322220000001',
+        '77001HSTNP100MA',
+        'HOUSTON PLANT',
+        'TX',
+        'HARRIS',
+        'C.I. Food Red 15',
+        2024,
       ),
-      triForm('1322220099999', '77001HSTNP100MA', 'C.I. Solvent Yellow 34', 2022),
+      ...Array.from({ length: 300 }, (_, n) =>
+        triSearchRow(
+          `13222201${String(n).padStart(5, '0')}`,
+          '77001HSTNP100MA',
+          'HOUSTON PLANT',
+          'TX',
+          'HARRIS',
+          'CHIC SOLVENT',
+          2023,
+        ),
+      ),
+      triSearchRow(
+        '1322220099999',
+        '77001HSTNP100MA',
+        'HOUSTON PLANT',
+        'TX',
+        'HARRIS',
+        'C.I. Solvent Yellow 34',
+        2022,
+      ),
     ];
-    stubFakeDmap({
-      'tri.tri_facility': facilities,
-      'tri.tri_reporting_form': forms,
-      'tri.tri_release_qty': [],
-    });
+    stubFakeDmap({ 'tri.tri_form_r_ez': forms });
 
     const call = await runToolContract(triSearchReleasesTool, {
       state: 'TX',
@@ -4068,7 +4262,7 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     const forms = Array.from({ length: 1600 }, (_, n) =>
       triForm(`1322230${String(n).padStart(6, '0')}`, BOEING, 'CHIC SOLVENT', 2023),
     );
-    const urls = stubFakeDmap({ 'tri.tri_reporting_form': forms, 'tri.tri_release_qty': [] });
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': forms });
 
     const call = await runToolContract(triGetFacilityReleasesTool, {
       facility_id: BOEING,
@@ -4090,13 +4284,14 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     expect(structured).toMatchObject({ nextOffset: 1503 });
     const text = textOf(call.content);
     expect(text).toContain(notice);
-    expect(text).toContain('No TRI releases found');
+    expect(text).toContain('offset 1503');
+    expect(text).not.toContain('No TRI releases found');
   });
 
-  it('epa_superfund_search_sites discloses a wildcard walk cut short on both surfaces', async () => {
+  it('epa_superfund_search_sites discloses a place-variant walk cut short on both surfaces', async () => {
     initDmapService({} as AppConfig, {} as StorageService);
     const sites = [
-      ...Array.from({ length: 300 }, (_, n) => semsSite(`V${n}`, 'COEUR D ALENE')),
+      ...Array.from({ length: 300 }, (_, n) => semsSite(`V${n}`, 'COEUR LAKE')),
       semsSite('X1', "COEUR D'ALENE"),
     ];
     stubFakeDmap({ 'sems.envirofacts_site': sites });
@@ -4108,7 +4303,7 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     });
 
     expect(call.isError).toBeFalsy();
-    const notice = WILDCARD_CAP_NOTICE("Coeur d'Alene", 300, 0);
+    const notice = PLACE_CAP_NOTICE("Coeur d'Alene", 300, 0);
     const structured = call.structuredContent as {
       sites: unknown[];
       notice?: string;
@@ -4119,16 +4314,18 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     expect(structured.notice).toBe(notice);
     // The walk stopped before DMAP ran out, so the next page starts where it stopped.
     expect(structured.nextOffset).toBe(300);
-    expect(structured.effectiveQuery).toBe("state=ID; city contains Coeur d'Alene");
+    expect(structured.effectiveQuery).toBe(
+      "state=ID; city contains Coeur d'Alene, matching spacing/punctuation variants",
+    );
     const text = textOf(call.content);
     expect(text).toContain(notice);
-    expect(text).toContain('No Superfund sites found.');
+    expect(text).toContain('offset 300');
+    expect(text).not.toContain('No Superfund sites found.');
   });
 
   it('matches a literal underscore as written, not as a one-character wildcard', async () => {
     const tables = {
-      ...PUNCTUATED_TABLES,
-      'tri.tri_reporting_form': [
+      'tri.tri_form_r_ez': [
         triForm('1322220000011', '77001HSTNP100MA', 'C112 resin', 2022),
         triForm('1322220000012', '77001HSTNP100MA', 'C_12 resin', 2022),
       ],
@@ -4239,7 +4436,7 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     );
 
     expect(urls[0]).toBe(
-      `https://data.epa.gov/dmapservice/tri.tri_reporting_form/tri_facility_id/equals/${BOEING}${NEWEST_FIRST_SORT}/1:26/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/tri_facility_id/equals/${BOEING}${NEWEST_FIRST_SORT}/1:26/json`,
     );
     expect(releases.map((r) => r.chemicalName)).toEqual(['Naphthalene', 'Chemical 1', 'Toluene']);
   });
@@ -4336,7 +4533,7 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     const ctx = createMockContext();
 
     const { items: releases } = await makeService().getTriReleases(
-      { facilityId: 'X', chemicalName: 'a'.repeat(3905), limit: 500 },
+      { facilityId: 'X', chemicalName: 'a'.repeat(3920), limit: 500 },
       ctx,
     );
 
@@ -4352,7 +4549,7 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
 
     // At limit 500, rows 1:501 make a 4,106-byte line; 98 records (1:99) take one digit fewer.
     const page = await makeService().getTriReleases(
-      { facilityId: 'X', chemicalName: 'a'.repeat(3906), limit: 500 },
+      { facilityId: 'X', chemicalName: 'a'.repeat(3921), limit: 500 },
       ctx,
     );
 
@@ -4370,7 +4567,7 @@ describe('DmapService text filters DMAP cannot carry in a URL path', () => {
     const urls = stubFakeDmap(boeingTables(3));
     await expect(
       makeService().getTriReleases(
-        { facilityId: 'X', chemicalName: 'a'.repeat(3993) },
+        { facilityId: 'X', chemicalName: 'a'.repeat(3923) },
         createMockContext(),
       ),
     ).rejects.toMatchObject({
@@ -4430,27 +4627,25 @@ describe('DmapService raised limits beside a near-limit text filter', () => {
     vi.restoreAllMocks();
   });
 
-  /** `count` TX facilities in a county named `county`, each with one 2023 form. */
+  /** `count` TX tri.tri_form_r_ez rows in a county named `county`, year 2023. */
   function longCountyTables(county: string, count: number): Record<string, DmapRow[]> {
-    const facilities = Array.from({ length: count }, (_, n) =>
-      triFacility(`77${String(n).padStart(13, '0')}`, `PLANT ${n}`, 'TX', county),
-    );
     return {
-      'tri.tri_facility': facilities,
-      'tri.tri_reporting_form': facilities.map((facility, n) =>
-        triForm(
+      'tri.tri_form_r_ez': Array.from({ length: count }, (_, n) =>
+        triSearchRow(
           `13232${String(n).padStart(8, '0')}`,
-          facility.tri_facility_id as string,
+          `77${String(n).padStart(13, '0')}`,
+          `PLANT ${n}`,
+          'TX',
+          county,
           'Benzene',
           2023,
         ),
       ),
-      'tri.tri_release_qty': [],
     };
   }
 
-  // A 3,820-letter county: rows 1:700 make a line DMAP counts as 4,095 bytes, rows 1:99 as 4,094.
-  const COUNTY = 'A'.repeat(3820);
+  // A 3,896-letter county: rows 1:700 make a line DMAP counts as 4,095 bytes, rows 1:99 as 4,094.
+  const COUNTY = 'A'.repeat(3896);
 
   it('epa_tri_search_releases serves limit 699 at the 98 records that fit, with limitNotice on both surfaces', async () => {
     initDmapService({} as AppConfig, {} as StorageService);
@@ -4597,16 +4792,26 @@ describe('DmapService raised limits beside a near-limit text filter', () => {
   );
 
   it('ends a wildcard walk whose next page no longer fits, where it would have failed filter_too_long', async () => {
-    // An apostrophe makes the county a wildcard filter. At limit 699 the walk reads 700-row pages:
-    // 1:700 counts 4,092 bytes and 701:1400 4,095, so the walk stops after one page, where 0.8.0's
-    // 201-row pages (202:402 at 4,094 bytes) would have read on.
-    const county = `${'A'.repeat(3816)}'`;
-    const nearVariant = `${'A'.repeat(3816)}S`;
-    const urls = stubFakeDmap(longCountyTables(nearVariant, 700));
+    // An apostrophe on chemicalName makes it a wildcard filter. At limit 699 the walk reads
+    // 700-row pages: 1:700 counts 4,092 bytes and 701:1400 4,095, so the walk stops after one page.
+    const chemicalName = `${'A'.repeat(3890)}'`;
+    const nearVariant = `${'A'.repeat(3890)}S`;
+    const rows = Array.from({ length: 700 }, (_, n) =>
+      triSearchRow(
+        `1323${String(n).padStart(9, '0')}`,
+        '77001HSTNP100MA',
+        'HOUSTON PLANT',
+        'TX',
+        'HARRIS',
+        nearVariant,
+        2023,
+      ),
+    );
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': rows });
     const ctx = createMockContext();
 
     const page = await makeService().searchTriReleases(
-      { state: 'TX', county, year: 2023, limit: 699 },
+      { state: 'TX', chemicalName, year: 2023, limit: 699 },
       ctx,
     );
 
@@ -4627,15 +4832,23 @@ describe('DmapService TRI chemical IDs', () => {
 
   /** Harris County 2023 shapes: benzene by CAS number, a category code, and a trade secret. */
   const chemicalForms = [
-    { ...triForm('1323001', 'FAC', 'Benzene', 2023), tri_chem_id: '0000071432' },
-    { ...triForm('1323002', 'FAC', 'Ethylbenzene', 2023), tri_chem_id: '0000100414' },
-    { ...triForm('1323003', 'FAC', 'Lead compounds', 2023), tri_chem_id: 'N420' },
-    { ...triForm('1323004', 'FAC', 'Trade Secret', 2023), tri_chem_id: 'TRD SECRT' },
-    triForm('1323005', 'FAC', 'Unrecorded', 2023),
+    triSearchRow('1323001', 'FAC', 'PLANT', 'TX', 'HARRIS', 'Benzene', 2023, {
+      tri_chem_id: '0000071432',
+    }),
+    triSearchRow('1323002', 'FAC', 'PLANT', 'TX', 'HARRIS', 'Ethylbenzene', 2023, {
+      tri_chem_id: '0000100414',
+    }),
+    triSearchRow('1323003', 'FAC', 'PLANT', 'TX', 'HARRIS', 'Lead compounds', 2023, {
+      tri_chem_id: 'N420',
+    }),
+    triSearchRow('1323004', 'FAC', 'PLANT', 'TX', 'HARRIS', 'Trade Secret', 2023, {
+      tri_chem_id: 'TRD SECRT',
+    }),
+    triSearchRow('1323005', 'FAC', 'PLANT', 'TX', 'HARRIS', 'Unrecorded', 2023),
   ];
 
   it('returns tri_chem_id as chemicalId, and casNumber exactly when the ID is numeric', async () => {
-    stubFakeDmap({ 'tri.tri_reporting_form': chemicalForms, 'tri.tri_release_qty': [] });
+    stubFakeDmap({ 'tri.tri_form_r_ez': chemicalForms });
 
     const { items } = await makeService().getTriReleases(
       { facilityId: 'FAC' },
@@ -4660,10 +4873,7 @@ describe('DmapService TRI chemical IDs', () => {
   });
 
   it('getTriReleases matches tri_chem_id exactly, beside year and chemical_name', async () => {
-    const urls = stubFakeDmap({
-      'tri.tri_reporting_form': chemicalForms,
-      'tri.tri_release_qty': [],
-    });
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': chemicalForms });
 
     const { items } = await makeService().getTriReleases(
       { facilityId: 'FAC', year: 2023, chemicalId: '0000071432', chemicalName: 'benzene' },
@@ -4672,15 +4882,12 @@ describe('DmapService TRI chemical IDs', () => {
 
     expect(items.map((r) => r.chemicalName)).toEqual(['Benzene']);
     expect(urls[0]).toBe(
-      `https://data.epa.gov/dmapservice/tri.tri_reporting_form/tri_facility_id/equals/FAC/and/reporting_year/equals/2023/and/tri_chem_id/equals/0000071432/and/cas_chem_name/contains/benzene${NEWEST_FIRST_SORT}/1:26/json`,
+      `https://data.epa.gov/dmapservice/tri.tri_form_r_ez/tri_facility_id/equals/FAC/and/reporting_year/equals/2023/and/tri_chem_id/equals/0000071432/and/cas_chem_name/contains/benzene${NEWEST_FIRST_SORT}/1:26/json`,
     );
   });
 
-  it('searchTriReleases binds tri_chem_id to the forms, after the join', async () => {
-    const urls = stubFakeDmap({
-      'tri.tri_facility': [triFacility('FAC', 'PLANT', 'TX', 'HARRIS')],
-      'tri.tri_reporting_form': chemicalForms,
-    });
+  it('searchTriReleases filters tri_chem_id directly on tri.tri_form_r_ez', async () => {
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': chemicalForms });
 
     const { items } = await makeService().searchTriReleases(
       { state: 'TX', county: 'HARRIS', year: 2023, chemicalId: 'TRD SECRT' },
@@ -4691,7 +4898,7 @@ describe('DmapService TRI chemical IDs', () => {
       ['Trade Secret', 'TRD SECRT'],
     ]);
     expect(urls[0]).toContain(
-      '/join/tri.tri_reporting_form/tri_facility_id/equals/tri_facility_id/and/reporting_year/equals/2023/and/tri_chem_id/equals/TRD%20SECRT/sort/',
+      '/tri.tri_form_r_ez/state_abbr/equals/TX/and/county_name/contains/HARRIS/and/reporting_year/equals/2023/and/tri_chem_id/equals/TRD%20SECRT/sort/',
     );
   });
 });
@@ -4819,7 +5026,7 @@ describe('DmapService water-system and Superfund call deadline', () => {
   });
 
   const waterNarrowing = (upstream: string) =>
-    `${upstream} did not finish the water system search within 50 seconds. Narrow it with zip_code, county, pws_type, or active_only, or call again later.`;
+    `${upstream} did not finish the water system search within 50 seconds. Narrow it with zip_code, county, name, pws_type, or active_only, or call again later.`;
 
   it.each([
     [
@@ -4847,7 +5054,7 @@ describe('DmapService water-system and Superfund call deadline', () => {
     [
       'a TRI search',
       () => makeService().searchTriReleases({ state: 'MT' }, createMockContext()),
-      'DMAP did not finish the TRI release search within 50 seconds. Narrow it with year, county, or chemical_name, leave include_release_breakdown off, or call again later.',
+      'DMAP did not finish the TRI release search within 50 seconds. Narrow it with year, county, or chemical_name, or call again later.',
     ],
   ])(
     'settles %s against a hung DMAP as a Timeout naming how to narrow it',
@@ -5101,6 +5308,61 @@ describe('epa_water_search_systems current violations from ECHO', () => {
     expect(lookup.searchParams.has('p_st')).toBe(false);
   });
 
+  it('checks name + state + has_violation via ECHO p_pid batch instead of state violator list', async () => {
+    const urls = stubWaterUpstreams(
+      {
+        'sdwis.water_system': [
+          {
+            pwsid: 'MI0002310',
+            pws_name: 'FLINT, CITY OF',
+            primacy_agency_code: 'MI',
+            city_name: 'FLINT',
+            zip_code: '48502',
+            pws_type_code: 'CWS',
+            primary_source_code: 'SWP',
+            population_served_count: 81252,
+            pws_activity_code: 'A',
+          },
+          {
+            pwsid: 'MI0002320',
+            pws_name: 'FLINT TOWNSHIP',
+            primacy_agency_code: 'MI',
+            city_name: 'FLINT',
+            zip_code: '48532',
+            pws_type_code: 'CWS',
+            primary_source_code: 'SWP',
+            population_served_count: 20142,
+            pws_activity_code: 'N',
+          },
+        ],
+      },
+      [
+        { pwsid: 'MI0002310', st: 'MI', type: 'CWS' },
+        { pwsid: 'MI9999999', st: 'MI', type: 'CWS' },
+      ],
+    );
+
+    const call = await runToolContract(waterSearchSystemsTool, {
+      name: 'Flint',
+      state: 'MI',
+      has_violation: true,
+    });
+
+    expect(call.isError).toBeFalsy();
+    expect(call.structuredContent).toMatchObject({
+      systems: [{ pwsid: 'MI0002310', name: 'FLINT, CITY OF', hasViolation: true }],
+      totalCount: 1,
+      effectiveQuery:
+        'state=MI; name contains Flint; has_violation=true, current SDWA violation per ECHO',
+    });
+    const text = textOf(call.content);
+    expect(text).toContain('### FLINT, CITY OF ⚠️ CURRENT VIOLATION');
+    expect(text).toContain('**PWSID:** MI0002310');
+    const lookup = new URL(echoUrls(urls)[0]!);
+    expect(lookup.searchParams.get('p_pid')).toBe('MI0002310,MI0002320');
+    expect(lookup.searchParams.has('p_st')).toBe(false);
+  });
+
   it('fails the call when ECHO fails, never reading as no violations', async () => {
     vi.useFakeTimers();
     stubWaterUpstreams(waTables, waViolators, async (url) =>
@@ -5237,4 +5499,907 @@ describe('DmapService.fetchTable retry classification', () => {
     expect((error as Error).cause).toBeInstanceOf(SyntaxError);
     expect(vi.getTimerCount()).toBe(0);
   });
+});
+
+describe('DmapService TRI tri.tri_form_r_ez (#96)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('queries tri.tri_form_r_ez in 1 request with EPA totals, range estimate, Form A, N150, and PII stripped', async () => {
+    const hasaRow: DmapRow = {
+      doc_ctrl_num: '1323221568304',
+      tri_facility_id: '98632HSNCX341IN',
+      facility_name: 'HASA INC',
+      county_name: 'COWLITZ',
+      state_abbr: 'WA',
+      epa_registry_id: '110061199162',
+      standardized_parent_company: 'HASA INC',
+      tri_chem_id: '0007782505',
+      cas_chem_name: 'Chlorine',
+      reporting_year: '2023',
+      form_type_ind: 'L',
+      total_on_site_release: 5,
+      total_off_site_release: 0,
+      total_on_off_site_release: 5,
+      air_total_release: 5,
+      water_total_release: 0,
+      land_total_release: 0,
+      uninj_i_tot_rel: 0,
+      uninj_iiv_tot_rel: 0,
+      uninj_8795_tot_rel: 0,
+      one_time_release_qty: null,
+      one_time_release_qty_na: '1',
+      fugitive_release_na: '0',
+      stack_release_na: '0',
+      water_release_na_1: '1',
+      rcra_c_release_na: '1',
+      oth_landf_release_na: '1',
+      land_trea_release_na: '1',
+      sub_surf_imp_release_na: '1',
+      oth_surf_imp_release_na: '1',
+      oth_disp_release_na: '1',
+      uninj_i_release_na: '1',
+      uninj_iiv_release_na: '1',
+      stack_release_range_code: '1',
+      ons_influent_conc_range_1: 'N',
+      asgn_public_contact: 'SYNTHETIC CONTACT',
+      asgn_public_contact_email: 'contact@example.com',
+      asgn_public_phone: '5550100000',
+      asgn_public_phone_ext: '100',
+      public_contact_person: 'SYNTHETIC PUBLIC',
+      public_contact_email: 'public@example.com',
+      public_contact_phone: '5550100001',
+      public_phone_ext: '101',
+      certif_name: 'SYNTHETIC CERTIFIER',
+      certif_official_title: 'MANAGER',
+      certif_signature: 'E',
+      certif_date_signed: '2024-05-06 14:25:59',
+    };
+    const formARow: DmapRow = {
+      doc_ctrl_num: '1323223263637',
+      tri_facility_id: '9890WYKMXX1EIST',
+      facility_name: 'YAKIMA',
+      county_name: 'YAKIMA',
+      state_abbr: 'WA',
+      epa_registry_id: '110072127753',
+      standardized_parent_company: 'NORTHSTAR ENERGY LLC',
+      tri_chem_id: '0001330207',
+      cas_chem_name: 'Xylene (mixed isomers)',
+      reporting_year: '2023',
+      form_type_ind: 'S',
+      total_on_site_release: 0,
+      total_off_site_release: 0,
+      total_on_off_site_release: 0,
+      air_total_release: 0,
+      water_total_release: 0,
+      land_total_release: 0,
+      uninj_i_tot_rel: 0,
+      uninj_iiv_tot_rel: 0,
+      uninj_8795_tot_rel: 0,
+      one_time_release_qty: 0,
+      one_time_release_qty_na: '0',
+    };
+    const urls = stubFakeDmap({ 'tri.tri_form_r_ez': [hasaRow, formARow] });
+
+    const page = await makeService().searchTriReleases(
+      { state: 'WA', year: 2023, includeReleaseBreakdown: true },
+      createMockContext(),
+    );
+
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain('/tri.tri_form_r_ez/');
+    expect(page.items).toEqual([
+      {
+        facilityId: '98632HSNCX341IN',
+        facilityName: 'HASA INC',
+        countyName: 'COWLITZ',
+        registryId: '110061199162',
+        parentCompany: 'HASA INC',
+        chemicalName: 'Chlorine',
+        chemicalId: '0007782505',
+        casNumber: '7782-50-5',
+        reportingYear: 2023,
+        releasesToAirInLbs: 5,
+        totalOnSiteReleasesInLbs: 5,
+        offSiteReleasesInLbs: 0,
+        totalReleasesInLbs: 5,
+        includesRangeEstimate: true,
+      },
+      {
+        facilityId: '9890WYKMXX1EIST',
+        facilityName: 'YAKIMA',
+        countyName: 'YAKIMA',
+        registryId: '110072127753',
+        parentCompany: 'NORTHSTAR ENERGY LLC',
+        chemicalName: 'Xylene (mixed isomers)',
+        chemicalId: '0001330207',
+        casNumber: '1330-20-7',
+        reportingYear: 2023,
+        formType: 'A',
+      },
+    ]);
+    const serialized = JSON.stringify(page.items);
+    for (const pii of [
+      'SYNTHETIC',
+      'contact@example.com',
+      'public@example.com',
+      '5550100000',
+      'certif_',
+      'asgn_public',
+      'public_contact',
+    ]) {
+      expect(serialized).not.toContain(pii);
+    }
+  });
+
+  it('sets includesRangeEstimate for each of the 16 on-site range-code columns and never for the 18 waste-treatment columns', async () => {
+    const onSiteRangeCols = [
+      'fugitive_release_range_code',
+      'stack_release_range_code',
+      'water_release_range_code_1',
+      'water_release_range_code_2',
+      'water_release_range_code_3',
+      'rcra_c_release_range_code',
+      'oth_landf_release_range_code',
+      'land_trea_release_range_code',
+      'surf_release_range_code',
+      'sub_surf_release_range_code',
+      'oth_surf_release_range_code',
+      'oth_disp_release_range_code',
+      'landf_8795_release_range_code',
+      'uninj_i_release_range_code',
+      'uninj_iiv_release_range_code',
+      'uninj_8795_release_range_code',
+    ];
+    const wasteTreatmentCols = [
+      ...Array.from({ length: 9 }, (_, i) => `ons_efficiency_range_code_${i + 1}`),
+      ...Array.from({ length: 9 }, (_, i) => `ons_influent_conc_range_${i + 1}`),
+    ];
+
+    const rows: DmapRow[] = [
+      ...onSiteRangeCols.map((col, idx) =>
+        triForm(`ON${String(idx).padStart(2, '0')}`, 'FACRANGE0000001', `Chem ${col}`, 2023, {
+          total_on_site_release: 5,
+          total_off_site_release: 0,
+          total_on_off_site_release: 5,
+          [col]: '1',
+        }),
+      ),
+      triForm('WT00', 'FACRANGE0000001', 'Waste Treatment Only', 2023, {
+        total_on_site_release: 100,
+        total_off_site_release: 0,
+        total_on_off_site_release: 100,
+        ...Object.fromEntries(wasteTreatmentCols.map((col) => [col, 'E3'])),
+      }),
+    ];
+    stubFakeDmap({ 'tri.tri_form_r_ez': rows });
+
+    const { items } = await makeService().getTriReleases(
+      { facilityId: 'FACRANGE0000001', limit: 30 },
+      createMockContext(),
+    );
+
+    const onSiteItems = items.filter((r) => r.chemicalName.startsWith('Chem '));
+    expect(onSiteItems).toHaveLength(16);
+    expect(onSiteItems.every((r) => r.includesRangeEstimate === true)).toBe(true);
+    const wtItem = items.find((r) => r.chemicalName === 'Waste Treatment Only');
+    expect(wtItem).toBeDefined();
+    expect(wtItem).not.toHaveProperty('includesRangeEstimate');
+  });
+
+  it('converts N150 using water_total_release and uninj_*_tot_rel (never water_release_1..3 or uninj_total_release)', async () => {
+    const westlakeRow: DmapRow = {
+      doc_ctrl_num: '1323221820754',
+      tri_facility_id: '70734BRDNCLOUIS',
+      facility_name: 'WESTLAKE VINYLS CO',
+      county_name: 'ASCENSION PARISH',
+      state_abbr: 'LA',
+      tri_chem_id: 'N150',
+      cas_chem_name: 'Dioxin and dioxin-like compounds',
+      reporting_year: '2023',
+      form_type_ind: 'L',
+      total_on_site_release: 2.4870815,
+      total_off_site_release: 167.1577143,
+      total_on_off_site_release: 169.6447958,
+      air_total_release: 1.9918255,
+      water_total_release: 0.495256,
+      // Poison pound values that must NEVER be read:
+      water_release_1: 0,
+      water_release_2: 0.0010909,
+      water_release_3: 999,
+      land_total_release: 0,
+      uninj_i_tot_rel: 0,
+      uninj_iiv_tot_rel: 0,
+      uninj_8795_tot_rel: 0,
+      uninj_total_release: 999,
+      fugitive_release_na: '0',
+      stack_release_na: '0',
+      water_release_na_1: '0',
+      water_release_na_2: '0',
+      rcra_c_release_na: '1',
+      uninj_i_release_na: '1',
+      one_time_release_qty: 422.5127,
+      one_time_release_qty_na: '0',
+      ons_efficiency_range_code_1: 'E5',
+    };
+    const rubiconRow: DmapRow = {
+      doc_ctrl_num: '1325224093536',
+      tri_facility_id: '70734RBCNN9156H',
+      facility_name: 'RUBICON LLC',
+      county_name: 'ASCENSION PARISH',
+      state_abbr: 'LA',
+      tri_chem_id: 'N150',
+      cas_chem_name: 'Dioxin and dioxin-like compounds',
+      reporting_year: '2025',
+      form_type_ind: 'L',
+      total_on_site_release: 0.728953,
+      total_off_site_release: 0,
+      total_on_off_site_release: 0.728953,
+      air_total_release: 0.66577,
+      water_total_release: 0,
+      land_total_release: 0.063183,
+      uninj_i_tot_rel: 0.063183,
+      uninj_iiv_tot_rel: 0,
+      uninj_8795_tot_rel: 0,
+      // Poison pound value that must NEVER be read:
+      uninj_total_release: 0.0001392,
+      fugitive_release_na: '0',
+      water_release_na_1: '1',
+      rcra_c_release_na: '1',
+      uninj_i_release_na: '0',
+      one_time_release_qty_na: '1',
+    };
+    stubFakeDmap({ 'tri.tri_form_r_ez': [westlakeRow, rubiconRow] });
+
+    const { items } = await makeService().searchTriReleases(
+      { state: 'LA', includeReleaseBreakdown: true },
+      createMockContext(),
+    );
+
+    const rubicon = items.find((r) => r.facilityId === '70734RBCNN9156H')!;
+    const westlake = items.find((r) => r.facilityId === '70734BRDNCLOUIS')!;
+
+    expect(westlake).toMatchObject({
+      reportedUnit: 'grams',
+      totalOnSiteReleasesInLbs: Number((2.4870815 / 453.59237).toPrecision(12)),
+      offSiteReleasesInLbs: Number((167.1577143 / 453.59237).toPrecision(12)),
+      totalReleasesInLbs: Number((169.6447958 / 453.59237).toPrecision(12)),
+      releasesToAirInLbs: Number((1.9918255 / 453.59237).toPrecision(12)),
+      releasesToWaterInLbs: Number((0.495256 / 453.59237).toPrecision(12)),
+      oneTimeReleaseInLbs: Number((422.5127 / 453.59237).toPrecision(12)),
+    });
+    expect(westlake).not.toHaveProperty('includesRangeEstimate');
+    expect(westlake).not.toHaveProperty('releasesToLandInLbs');
+    expect(westlake).not.toHaveProperty('releasesToUndergroundInjectionInLbs');
+
+    expect(rubicon).toMatchObject({
+      reportedUnit: 'grams',
+      releasesToAirInLbs: Number((0.66577 / 453.59237).toPrecision(12)),
+      releasesToUndergroundInjectionInLbs: Number((0.063183 / 453.59237).toPrecision(12)),
+      totalOnSiteReleasesInLbs: Number((0.728953 / 453.59237).toPrecision(12)),
+    });
+    // land_total_release (0.063183) - uninj (0.063183) = 0 with all land NA = "1" -> omitted.
+    expect(rubicon).not.toHaveProperty('releasesToLandInLbs');
+  });
+
+  it('subtracts underground injection from land_total_release and honors land *_release_na sparsity', async () => {
+    const invOrange = triSearchRow(
+      '1323221856750',
+      'FACORANGE000001',
+      'INV NYLON ORANGE',
+      'TX',
+      'ORANGE',
+      'Ammonia',
+      2023,
+      {
+        land_total_release: 82000,
+        uninj_i_tot_rel: 82000,
+        uninj_iiv_tot_rel: 0,
+        uninj_8795_tot_rel: 0,
+        uninj_i_release_na: '0',
+        oth_disp_release_na: '0',
+        rcra_c_release_na: '1',
+        total_on_site_release: 82000,
+        total_off_site_release: 0,
+        total_on_off_site_release: 82000,
+      },
+    );
+    const invVictoria = triSearchRow(
+      '1323222069902',
+      'FACVICTOR000001',
+      'INV NYLON VICTORIA',
+      'TX',
+      'VICTORIA',
+      'Ammonia',
+      2023,
+      {
+        land_total_release: 27546,
+        uninj_i_tot_rel: 27546,
+        uninj_iiv_tot_rel: 0,
+        uninj_8795_tot_rel: 0,
+        uninj_i_release_na: '0',
+        rcra_c_release_na: '1',
+        oth_disp_release_na: '1',
+        total_on_site_release: 27546,
+        total_off_site_release: 0,
+        total_on_off_site_release: 27546,
+      },
+    );
+    stubFakeDmap({ 'tri.tri_form_r_ez': [invOrange, invVictoria] });
+
+    const { items } = await makeService().searchTriReleases(
+      { state: 'TX', year: 2023, includeReleaseBreakdown: true },
+      createMockContext(),
+    );
+
+    expect(items[0]).toMatchObject({
+      facilityId: 'FACORANGE000001',
+      releasesToUndergroundInjectionInLbs: 82000,
+      releasesToLandInLbs: 0,
+    });
+    expect(items[1]).toMatchObject({
+      facilityId: 'FACVICTOR000001',
+      releasesToUndergroundInjectionInLbs: 27546,
+    });
+    expect(items[1]).not.toHaveProperty('releasesToLandInLbs');
+  });
+
+  it('short-circuits Form A rows on getTriReleases even with zeroed quantities and range codes', async () => {
+    stubFakeDmap({
+      'tri.tri_form_r_ez': [
+        {
+          doc_ctrl_num: '1323223263637',
+          tri_facility_id: '9890WYKMXX1EIST',
+          tri_chem_id: '0001330207',
+          cas_chem_name: 'Xylene (mixed isomers)',
+          reporting_year: '2023',
+          form_type_ind: 'S',
+          total_on_site_release: 0,
+          total_off_site_release: 0,
+          total_on_off_site_release: 0,
+          air_total_release: 0,
+          water_total_release: 0,
+          land_total_release: 0,
+          uninj_i_tot_rel: 0,
+          one_time_release_qty: 0,
+          one_time_release_qty_na: '0',
+          stack_release_range_code: '1',
+          certif_name: 'SYNTHETIC CERTIFIER',
+        },
+      ],
+    });
+
+    const { items } = await makeService().getTriReleases(
+      { facilityId: '9890WYKMXX1EIST', year: 2023 },
+      createMockContext(),
+    );
+
+    expect(items).toEqual([
+      {
+        facilityId: '9890WYKMXX1EIST',
+        chemicalName: 'Xylene (mixed isomers)',
+        chemicalId: '0001330207',
+        casNumber: '1330-20-7',
+        reportingYear: 2023,
+        formType: 'A',
+      },
+    ]);
+  });
+
+  describe('sort_by: total_releases ranking, N150 gating, and notice composition', () => {
+    const rankingRows: DmapRow[] = [
+      triSearchRow(
+        'D-LOW',
+        'TX0000000000001',
+        'SMALL PLANT',
+        'TX',
+        'HARRIS',
+        'Ethylene oxide',
+        2023,
+        {
+          tri_chem_id: '0000075218',
+          total_on_site_release: 100,
+          total_off_site_release: 50,
+          total_on_off_site_release: 150,
+        },
+      ),
+      triSearchRow(
+        'D-TOP-B',
+        'TX0000000000002',
+        'TIE PLANT B',
+        'TX',
+        'HARRIS',
+        'Ethylene oxide',
+        2023,
+        {
+          tri_chem_id: '0000075218',
+          total_on_site_release: 7274,
+          total_off_site_release: 2977.65,
+          total_on_off_site_release: 10251.65,
+        },
+      ),
+      triSearchRow(
+        'D-TOP-A',
+        'TX0000000000003',
+        'TIE PLANT A',
+        'TX',
+        'HARRIS',
+        'Lead compounds',
+        2023,
+        {
+          tri_chem_id: 'N420',
+          total_on_site_release: 10251.65,
+          total_off_site_release: 0,
+          total_on_off_site_release: 10251.65,
+        },
+      ),
+      triSearchRow(
+        'D-N150',
+        'TX0000000000004',
+        'DIOXIN PLANT',
+        'TX',
+        'HARRIS',
+        'Dioxin and dioxin-like compounds',
+        2023,
+        {
+          tri_chem_id: 'N150',
+          total_on_site_release: 10,
+          total_off_site_release: 50000,
+          total_on_off_site_release: 50010,
+        },
+      ),
+    ];
+
+    it('ranks descending with doc_ctrl_num tiebreak, deterministic paging, and excludes N150 with notice when unfiltered', async () => {
+      const urls = stubFakeDmap({ 'tri.tri_form_r_ez': rankingRows });
+      const ctx1 = createMockContext();
+      const ctx2 = createMockContext();
+
+      const page1 = await makeService().searchTriReleases(
+        { state: 'TX', year: 2023, sortBy: 'total_releases', limit: 2 },
+        ctx1,
+      );
+      const page2 = await makeService().searchTriReleases(
+        { state: 'TX', year: 2023, sortBy: 'total_releases', offset: 2, limit: 2 },
+        ctx2,
+      );
+
+      expect(urls[0]).toContain(`/tri_chem_id/notEquals/N150${BY_TOTAL_RELEASES_SORT}/1:3/json`);
+      expect(page1.items.map((r) => r.facilityId)).toEqual(['TX0000000000003', 'TX0000000000002']);
+      expect(page1.nextOffset).toBe(2);
+      expect(page2.items.map((r) => r.facilityId)).toEqual(['TX0000000000001']);
+      expect(page2).not.toHaveProperty('nextOffset');
+      expect(getEnrichment(ctx1).notice).toContain('N150');
+    });
+
+    it('excludes N150 with notice when chemical_name can mix dioxin with pound-reported chemicals ("compounds")', async () => {
+      const urls = stubFakeDmap({ 'tri.tri_form_r_ez': rankingRows });
+      const ctx = createMockContext();
+
+      const { items } = await makeService().searchTriReleases(
+        { state: 'TX', year: 2023, chemicalName: 'compounds', sortBy: 'total_releases' },
+        ctx,
+      );
+
+      expect(urls[0]).toContain('/tri_chem_id/notEquals/N150');
+      expect(items.map((r) => r.chemicalId)).toEqual(['N420']);
+      expect(getEnrichment(ctx).notice).toContain('N150');
+    });
+
+    it.each([
+      ['chemicalId N150', { chemicalId: 'N150' }],
+      ['chemicalName dioxin', { chemicalName: 'dioxin' }],
+      ['chemicalName dioxin-like', { chemicalName: 'dioxin-like' }],
+      [
+        'chemicalName Dioxin and dioxin-like compounds',
+        { chemicalName: 'Dioxin and dioxin-like compounds' },
+      ],
+    ])('keeps N150 with no notEquals filter and no notice for %s', async (_, filter) => {
+      const urls = stubFakeDmap({ 'tri.tri_form_r_ez': rankingRows });
+      const ctx = createMockContext();
+
+      const { items } = await makeService().searchTriReleases(
+        { state: 'TX', year: 2023, sortBy: 'total_releases', ...filter },
+        ctx,
+      );
+
+      expect(urls[0]).not.toContain('notEquals/N150');
+      expect(urls[0]).toContain(BY_TOTAL_RELEASES_SORT);
+      expect(items.map((r) => r.chemicalId)).toEqual(['N150']);
+      expect(items[0]?.reportedUnit).toBe('grams');
+      expect(getEnrichment(ctx)).not.toHaveProperty('notice');
+    });
+
+    it.each([
+      ['non-N150 chemicalId', { chemicalId: '0000075218' }],
+      ['chemicalName Ethylene oxide', { chemicalName: 'Ethylene oxide' }],
+    ])('omits notEquals/N150 and emits no dioxin notice for %s', async (_, filter) => {
+      const urls = stubFakeDmap({ 'tri.tri_form_r_ez': rankingRows });
+      const ctx = createMockContext();
+
+      const { items } = await makeService().searchTriReleases(
+        { state: 'TX', year: 2023, sortBy: 'total_releases', ...filter },
+        ctx,
+      );
+
+      expect(urls[0]).not.toContain('notEquals/N150');
+      expect(urls[0]).toContain(BY_TOTAL_RELEASES_SORT);
+      expect(items.map((r) => r.totalReleasesInLbs)).toEqual([10251.65, 150]);
+      expect(getEnrichment(ctx)).not.toHaveProperty('notice');
+    });
+
+    it('composes place-scan notice and dioxin-exclusion notice into one notice on both tool surfaces', async () => {
+      initDmapService({} as AppConfig, {} as StorageService);
+      const rows = Array.from({ length: 300 }, (_, n) =>
+        triSearchRow(
+          `1323${String(n).padStart(9, '0')}`,
+          '20744VRNTB2200W',
+          'VARIANT PLANT',
+          'MD',
+          'PRINCE WILLIAM',
+          'Lead',
+          2023,
+          {
+            tri_chem_id: '0007439921',
+            total_on_site_release: 300 - n,
+            total_off_site_release: 0,
+            total_on_off_site_release: 300 - n,
+          },
+        ),
+      );
+      stubFakeDmap({ 'tri.tri_form_r_ez': rows });
+
+      const call = await runToolContract(triSearchReleasesTool, {
+        state: 'MD',
+        county: "Prince George's",
+        year: 2023,
+        sort_by: 'total_releases',
+      });
+
+      expect(call.isError).toBeFalsy();
+      const structured = call.structuredContent as { notice?: string };
+      expect(structured.notice).toContain('searched by a distinctive word');
+      expect(structured.notice).toContain('Dioxin and dioxin-like compounds (N150) are excluded');
+      const text = textOf(call.content);
+      expect(text).toContain('searched by a distinctive word');
+      expect(text).toContain('Dioxin and dioxin-like compounds (N150) are excluded');
+    });
+  });
+});
+
+describe('issues #88 and #89: DMAP accent/quote/dash folding and place-name variants', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("matches SEMS city Cañon City in NFC and NFD, Coeur d’Alene with curly apostrophe, and Campbell's Cleaners against stored curly apostrophe (#88)", async () => {
+    const sites = [
+      semsSite('CO0001', 'CANON CITY', 'CO'),
+      semsSite('CO0002', 'CANON CITY', 'CO'),
+      semsSite('ID0001', "COEUR D'ALENE", 'ID'),
+      semsSite('ID0002', 'COEUR D ALENE', 'ID'),
+      {
+        site_id: 'NM0001',
+        name: 'CAMPBELL\u2019S CLEANERS',
+        city_name: 'ALBUQUERQUE',
+        fk_ref_state_code: 'NM',
+      },
+      {
+        site_id: 'NM0002',
+        name: 'CAMPBELL\u2019S CLEANERS (FORMER)',
+        city_name: 'ALBUQUERQUE',
+        fk_ref_state_code: 'NM',
+      },
+    ];
+    stubFakeDmap({ 'sems.envirofacts_site': sites });
+    const service = makeService();
+
+    const nfc = await service.searchSuperfund(
+      { state: 'CO', city: 'Cañon City' },
+      createMockContext(),
+    );
+    expect(nfc.items.map((s) => s.siteId)).toEqual(['CO0001', 'CO0002']);
+
+    const nfd = await service.searchSuperfund(
+      { state: 'CO', city: 'Can\u0303on City' },
+      createMockContext(),
+    );
+    expect(nfd.items.map((s) => s.siteId)).toEqual(['CO0001', 'CO0002']);
+
+    const coeur = await service.searchSuperfund(
+      { state: 'ID', city: 'Coeur d\u2019Alene' },
+      createMockContext(),
+    );
+    expect(coeur.items.map((s) => s.siteId)).toEqual(['ID0001', 'ID0002']);
+
+    const campbell = await service.searchSuperfund(
+      { name: "Campbell's Cleaners" },
+      createMockContext(),
+    );
+    expect(campbell.items.map((s) => s.siteId)).toEqual(['NM0001', 'NM0002']);
+  });
+
+  it('matches TRI chemical_name with curly apostrophe and en-dash, and county with curly apostrophe or Latin accent (#88)', async () => {
+    const rows = [
+      triSearchRow(
+        '1',
+        '77001HSTNP100MA',
+        'PLANT',
+        'TX',
+        'HARRIS',
+        "4,4'-Methylenedianiline",
+        2023,
+      ),
+      triSearchRow('2', '20743PRNCG1500W', 'MD PLANT', 'MD', "PRINCE GEORGE'S", 'Lead', 2023),
+      triSearchRow('3', '00960BYMN1000PR', 'PR PLANT', 'PR', 'BAYAMON MUNICIPIO', 'Lead', 2023),
+      triSearchRow(
+        '4',
+        '77001HSTNP100MA',
+        'PLANT',
+        'TX',
+        'HARRIS',
+        'Alcohols, C8-16, γ-ω-perfluoro',
+        2023,
+      ),
+      triSearchRow(
+        '5',
+        '77001HSTNP100MA',
+        'PLANT',
+        'TX',
+        'HARRIS',
+        'Alcohols, C8-16, α-ω-perfluoro',
+        2023,
+      ),
+      triSearchRow(
+        '6',
+        '77001HSTNP100MA',
+        'PLANT',
+        'TX',
+        'HARRIS',
+        'Alcohols, C8-16, g-w-perfluoro',
+        2023,
+      ),
+    ];
+    stubFakeDmap({ 'tri.tri_form_r_ez': rows });
+    const service = makeService();
+
+    const curlyChem = await service.searchTriReleases(
+      { state: 'TX', year: 2023, chemicalName: '4,4\u2019-Methylenedianiline' },
+      createMockContext(),
+    );
+    expect(curlyChem.items.map((r) => r.chemicalName)).toEqual(["4,4'-Methylenedianiline"]);
+
+    const enDashChem = await service.searchTriReleases(
+      { state: 'TX', year: 2023, chemicalName: "4,4'\u2013Methylenedianiline" },
+      createMockContext(),
+    );
+    expect(enDashChem.items.map((r) => r.chemicalName)).toEqual(["4,4'-Methylenedianiline"]);
+
+    const curlyCounty = await service.searchTriReleases(
+      { state: 'MD', year: 2023, county: 'Prince George\u2019s' },
+      createMockContext(),
+    );
+    expect(curlyCounty.items.map((r) => r.countyName)).toEqual(["PRINCE GEORGE'S"]);
+
+    const bayamonNfc = await service.searchTriReleases(
+      { state: 'PR', county: 'Bayamón' },
+      createMockContext(),
+    );
+    expect(bayamonNfc.items.map((r) => r.countyName)).toEqual(['BAYAMON MUNICIPIO']);
+
+    const bayamonNfd = await service.searchTriReleases(
+      { state: 'PR', county: 'Bayamo\u0301n' },
+      createMockContext(),
+    );
+    expect(bayamonNfd.items.map((r) => r.countyName)).toEqual(['BAYAMON MUNICIPIO']);
+
+    const greek = await service.searchTriReleases(
+      { state: 'TX', year: 2023, chemicalName: 'γ-ω-perfluoro' },
+      createMockContext(),
+    );
+    expect(greek.items.map((r) => r.chemicalName)).toEqual(['Alcohols, C8-16, γ-ω-perfluoro']);
+  });
+
+  it('matches SDWIS county Doña Ana in NFC and NFD against stored Dona Ana (#88)', async () => {
+    const systems = [
+      waterSystem(1, { pwsid: 'NM3500107', primacy_agency_code: 'NM', county_served: 'Dona Ana' }),
+      waterSystem(2, { pwsid: 'NM3500200', primacy_agency_code: 'NM', county_served: 'Sandoval' }),
+    ];
+    const urls = stubFakeDmap(countyTables(systems));
+    const service = makeService();
+
+    const nfc = await service.searchWaterSystems(
+      { state: 'NM', county: 'Doña Ana' },
+      createMockContext(),
+    );
+    expect(nfc.items.map((s) => s.pwsid)).toEqual(['NM3500107']);
+    expect(urls[0]).toContain('/county_served/contains/Do_a%20Ana/');
+
+    const nfd = await service.searchWaterSystems(
+      { state: 'NM', county: 'Don\u0303a Ana' },
+      createMockContext(),
+    );
+    expect(nfd.items.map((s) => s.pwsid)).toEqual(['NM3500107']);
+  });
+
+  it('matches St./Saint, Ste./Sainte, and camelCase/spacing county and city variants across TRI, SDWIS, and SEMS (#89)', async () => {
+    const urls = stubFakeDmap({
+      'tri.tri_form_r_ez': [
+        triSearchRow('1', '63101MO1', 'MO PLANT', 'MO', 'ST LOUIS', 'Lead', 2023),
+        triSearchRow('2', '63102MO2', 'CITY PLANT', 'MO', 'ST LOUIS (CITY)', 'Lead', 2023),
+        triSearchRow('3', '60101IL1', 'DUPAGE PLANT', 'IL', 'DUPAGE', 'Lead', 2023),
+        triSearchRow('4', '60102IL2', 'DU PAGE PLANT', 'IL', 'DU PAGE', 'Lead', 2023),
+        triSearchRow('5', '60103IL3', 'PAGE PLANT', 'IL', 'PAGE', 'Lead', 2023),
+      ],
+      ...countyTables([
+        waterSystem(1, { pwsid: 'MO0001', primacy_agency_code: 'MO', county_served: 'St. Louis' }),
+        waterSystem(2, {
+          pwsid: 'MO0002',
+          primacy_agency_code: 'MO',
+          county_served: 'Franklin,St. Louis',
+        }),
+        waterSystem(3, {
+          pwsid: 'MO0003',
+          primacy_agency_code: 'MO',
+          county_served: 'St. Louis city',
+        }),
+        waterSystem(4, {
+          pwsid: 'MO0004',
+          primacy_agency_code: 'MO',
+          county_served: 'Ste. Genevieve',
+        }),
+        waterSystem(5, { pwsid: 'IL0001', primacy_agency_code: 'IL', county_served: 'DuPage' }),
+      ]),
+      'sems.envirofacts_site': [
+        semsSite('MO1', 'ST LOUIS', 'MO'),
+        semsSite('MO2', 'ST. LOUIS', 'MO'),
+        semsSite('MO3', 'ST.  LOUIS', 'MO'),
+        semsSite('MO4', 'LOUISIANA', 'MO'),
+        semsSite('MO5', 'EAST LOUIS', 'MO'),
+        semsSite('IL1', 'EAST ST LOUIS', 'IL'),
+        semsSite('IL2', 'EAST SAINT LOUIS', 'IL'),
+        semsSite('IL3', 'ST. LOUIS', 'IL'),
+        semsSite('AR1', 'WEST HELENA', 'AR'),
+        semsSite('CA1', 'ST. HELENA', 'CA'),
+        semsSite('MS1', 'DE SOTO', 'MS'),
+        semsSite('MS2', 'DESOTO', 'MS'),
+      ],
+    });
+    const service = makeService();
+
+    // TRI St. Louis / Saint Louis
+    for (const county of ['St. Louis', 'St Louis', 'Saint Louis']) {
+      const res = await service.searchTriReleases({ state: 'MO', county }, createMockContext());
+      expect(res.items.map((r) => r.countyName)).toEqual(['ST LOUIS', 'ST LOUIS (CITY)']);
+    }
+
+    // TRI DuPage / Du Page probe on Page and exclude unrelated Page
+    for (const county of ['DuPage', 'Du Page']) {
+      const before = urls.length;
+      const res = await service.searchTriReleases({ state: 'IL', county }, createMockContext());
+      expect(res.items.map((r) => r.countyName)).toEqual(['DUPAGE', 'DU PAGE']);
+      expect(urls[before]).toContain('/county_name/contains/Page/');
+    }
+
+    // Water St. Louis / Saint Louis excludes St. Louis city
+    for (const county of ['St. Louis', 'Saint Louis']) {
+      const res = await service.searchWaterSystems({ state: 'MO', county }, createMockContext());
+      expect(res.items.map((s) => s.pwsid)).toEqual(['MO0001', 'MO0002']);
+    }
+
+    // Water Ste. Genevieve / Sainte Genevieve
+    for (const county of ['Ste. Genevieve', 'Sainte Genevieve']) {
+      const res = await service.searchWaterSystems({ state: 'MO', county }, createMockContext());
+      expect(res.items.map((s) => s.pwsid)).toEqual(['MO0004']);
+    }
+
+    // Water Du Page / DuPage
+    for (const county of ['Du Page', 'DuPage']) {
+      const res = await service.searchWaterSystems({ state: 'IL', county }, createMockContext());
+      expect(res.items.map((s) => s.pwsid)).toEqual(['IL0001']);
+    }
+
+    // SEMS St. Louis / Saint Louis matches ST LOUIS, ST. LOUIS, ST.  LOUIS and excludes LOUISIANA & EAST LOUIS
+    for (const city of ['St. Louis', 'Saint Louis']) {
+      const res = await service.searchSuperfund({ state: 'MO', city }, createMockContext());
+      expect(res.items.map((s) => s.siteId)).toEqual(['MO1', 'MO2', 'MO3']);
+    }
+
+    // Non-leading saint word East St. Louis matches variants and excludes ST. LOUIS
+    const east = await service.searchSuperfund(
+      { state: 'IL', city: 'East St. Louis' },
+      createMockContext(),
+    );
+    expect(east.items.map((s) => s.siteId)).toEqual(['IL1', 'IL2']);
+
+    // St. Helena excludes WEST HELENA
+    const helena = await service.searchSuperfund({ city: 'St. Helena' }, createMockContext());
+    expect(helena.items.map((s) => s.siteId)).toEqual(['CA1']);
+
+    // De Soto matches both DE SOTO and DESOTO
+    const soto = await service.searchSuperfund(
+      { state: 'MS', city: 'De Soto' },
+      createMockContext(),
+    );
+    expect(soto.items.map((s) => s.siteId)).toEqual(['MS1', 'MS2']);
+  });
+
+  it('extractPlaceProbe handles camelCase, separate-word prefixes, accents, short remainders, and negative cases', () => {
+    expect(extractPlaceProbe('DuPage')).toEqual({ probe: 'Page', variantProbe: true });
+    expect(extractPlaceProbe('Du Page')).toEqual({ probe: 'Page', variantProbe: true });
+    expect(extractPlaceProbe('McLean')).toEqual({ probe: 'Lean', variantProbe: true });
+    expect(extractPlaceProbe('DeKalb')).toEqual({ probe: 'Kalb', variantProbe: true });
+    expect(extractPlaceProbe('DeWitt')).toEqual({ probe: 'Witt', variantProbe: true });
+    expect(extractPlaceProbe('La Crosse')).toEqual({ probe: 'Crosse', variantProbe: true });
+    expect(extractPlaceProbe('Le Sueur')).toEqual({ probe: 'Sueur', variantProbe: true });
+    expect(extractPlaceProbe('De Soto')).toEqual({ probe: 'Soto', variantProbe: true });
+    expect(extractPlaceProbe('St. Louis')).toEqual({
+      probe: 'Louis',
+      variantProbe: true,
+      saintKind: 'st',
+    });
+    expect(extractPlaceProbe('Saint Louis')).toEqual({
+      probe: 'Louis',
+      variantProbe: true,
+      saintKind: 'st',
+    });
+    expect(extractPlaceProbe('Ste. Genevieve')).toEqual({
+      probe: 'Genevieve',
+      variantProbe: true,
+      saintKind: 'ste',
+    });
+    expect(extractPlaceProbe('St. François')).toEqual({
+      probe: 'François',
+      variantProbe: true,
+      saintKind: 'st',
+    });
+    expect(extractPlaceProbe('La Cañada')).toEqual({ probe: 'Cañada', variantProbe: true });
+    expect(extractPlaceProbe('East St. Louis')).toEqual({
+      probe: 'Louis',
+      variantProbe: true,
+      saintKind: 'st',
+    });
+    expect(extractPlaceProbe('South St. Paul')).toEqual({
+      probe: 'South',
+      variantProbe: true,
+      saintKind: 'st',
+    });
+    expect(extractPlaceProbe('St. Joe')).toEqual({
+      probe: 'Joe',
+      variantProbe: true,
+      saintKind: 'st',
+    });
+    expect(extractPlaceProbe('McRae')).toEqual({ probe: 'McRae', variantProbe: false });
+    // Negative cases: go upstream intact
+    expect(extractPlaceProbe('Denton')).toEqual({ probe: 'Denton', variantProbe: false });
+    expect(extractPlaceProbe('Stanton')).toEqual({ probe: 'Stanton', variantProbe: false });
+    expect(extractPlaceProbe('Lansing')).toEqual({ probe: 'Lansing', variantProbe: false });
+    expect(extractPlaceProbe('DEWITT')).toEqual({ probe: 'DEWITT', variantProbe: false });
+    expect(extractPlaceProbe('Doña Ana')).toEqual({ probe: 'Doña Ana', variantProbe: false });
+    expect(extractPlaceProbe('Cañon City')).toEqual({ probe: 'Cañon City', variantProbe: false });
+    expect(extractPlaceProbe('FAIRBANKS NORTH STAR')).toEqual({
+      probe: 'FAIRBANKS NORTH STAR',
+      variantProbe: false,
+    });
+  });
+
+  it('foldDmapText folds Latin accents, curly quotes, dashes, and spaces while keeping Greek and _/? distinct', () => {
+    expect(foldDmapText('Can\u0303on   City')).toBe('canon city');
+    expect(foldDmapText('“Campbell’s” – Cleaners')).toBe('"campbell\'s" - cleaners');
+    expect(foldDmapText('γ-ω-perfluoro')).toBe('γ-ω-perfluoro');
+    expect(foldDmapText('α-ω-perfluoro')).not.toBe(foldDmapText('γ-ω-perfluoro'));
+    expect(foldDmapText('g-w-perfluoro')).not.toBe(foldDmapText('γ-ω-perfluoro'));
+    expect(foldDmapText('C_12')).toBe('c_12');
+    expect(foldDmapText('C?12')).toBe('c?12');
+    expect(placeNameKey('Ste. Genevieve')).toBe('stegenevieve');
+    expect(placeNameKey('Sainte Genevieve')).toBe('stegenevieve');
+  });
+
+  it('runs foldDmapText, placeNameKey, extractPlaceProbe, and placeVariantQualifier in linear CPU time', () => {
+    expectLinearCpu(foldDmapText);
+    expectLinearCpu(placeNameKey);
+    expectLinearCpu(extractPlaceProbe);
+    expectLinearCpu(placeVariantQualifier);
+  }, 0);
 });

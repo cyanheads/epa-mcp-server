@@ -16,9 +16,9 @@ import { formatHeading } from '@/mcp-server/tools/format-heading.js';
 import { formatNotice } from '@/mcp-server/tools/format-notice.js';
 import { formatTriReleaseLines } from '@/mcp-server/tools/format-tri-release.js';
 import {
-  invalidStateError,
+  invalidPostalStateError,
   normalizeChemicalId,
-  normalizeState,
+  normalizePostalState,
   stateNoticeEnrichment,
   stateNoticeTrailer,
   stateSchema,
@@ -26,6 +26,7 @@ import {
 import {
   clampLimit,
   continueGuidance,
+  earlyStopEmptyMessage,
   limitSchema,
   offsetSchema,
   pagingEnrichment,
@@ -38,19 +39,16 @@ import {
   triEmptyResultHints,
 } from '@/mcp-server/tools/tri-filters.js';
 import { triReleaseSchema } from '@/mcp-server/tri-release-schema.js';
-import { bareCountyName } from '@/services/county-name.js';
-import { getDmapService } from '@/services/dmap/dmap-service.js';
+import { stripCountySuffix } from '@/services/county-name.js';
+import { getDmapService, placeVariantQualifier } from '@/services/dmap/dmap-service.js';
 
-/**
- * Most release records one call returns: the breakdown of a full page is one wave, three
- * side-by-side `doc_ctrl_num in` requests of 233 submissions (dmap-service BREAKDOWN_CONCURRENCY).
- */
+/** Most release records one call returns (kept at 699 to bound tri.tri_form_r_ez page payload size). */
 const SEARCH_CAP = 699;
 
 export const triSearchReleasesTool = tool('epa_tri_search_releases', {
   title: 'Search TRI Releases by Region',
   description:
-    'TRI: Search Toxic Release Inventory data across facilities in a state or county, for one reporting year or, without year, every available year newest first. Returns facility name and county, TRI facility ID, EPA Registry ID (the registry_id epa_echo_get_facility takes), parent company, chemical name and TRI chemical ID with its CAS number, and the Form R one-time release quantity; set include_release_breakdown to add on-site releases by medium (air, water, land, and underground-injection) and their total, at the cost of a slower call. Quantities are in pounds; dioxin and dioxin-like compounds, which TRI has facilities report in grams, are converted and marked with reportedUnit. Records come in reporting-year order, not ranked by quantity; page through a large match with offset and nextOffset. Use to build an environmental exposure profile for an area. Use epa_tri_get_facility_releases for detailed release records for a single facility. TRI data lags ~18 months from the current calendar year.',
+    'TRI: Search Toxic Release Inventory data across facilities in a state or county, for one reporting year or, without year, every available year newest first. Returns facility name and county, TRI facility ID, EPA Registry ID (the registry_id epa_echo_get_facility takes), parent company, chemical name and TRI chemical ID with its CAS number, and on Form R rows EPA on-site, off-site, and combined release totals plus one-time release quantity (Form A certifications carry formType "A" with quantities omitted); set include_release_breakdown to add on-site releases by medium (air, water, land, and underground-injection) from the same row. Quantities are in pounds; dioxin and dioxin-like compounds (N150), which TRI has facilities report in grams, are converted and marked with reportedUnit. Default order is newest reporting year first; pass sort_by "total_releases" to rank by combined on-site + off-site total descending. Page through large matches with offset and nextOffset. Use epa_tri_get_facility_releases for detailed release records for a single facility. Reports for a year are due the following July 1; omit year for the newest available.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -60,7 +58,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
       .max(4094)
       .optional()
       .describe(
-        'County name to narrow results within the state, e.g. "King". Case-insensitive partial match on the bare name, so a short name can also match a longer one (LAKE matches LAKE OF THE WOODS; check countyName on each record); a trailing "County", "Parish", "Borough", "City and Borough", "Census Area", or "Municipality" is dropped before matching. Punctuation is matched as written ("Prince George\'s").',
+        'County name to narrow results within the state, e.g. "King". Case-insensitive partial match on the bare name (LAKE matches LAKE OF THE WOODS; check countyName); drops trailing County/Parish/Borough/City and Borough/Census Area/Municipality and folds accents, curly quotes, dashes, spacing, punctuation, and St./Saint or Ste./Sainte variants.',
       ),
     year: z
       .number()
@@ -69,17 +67,23 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
       .max(2030)
       .optional()
       .describe(
-        'Reporting year. Omit to search every available year in the state, newest reporting year first, so the first page holds the most recent filings. TRI data lags ~18 months.',
+        'Reporting year. Omit to search every available year in the state, newest reporting year first by default. Reports for a year are due the following July 1; omit year for the newest available.',
       ),
     chemical_name: chemicalNameSchema,
     chemical_id: triChemicalIdSchema,
+    sort_by: z
+      .enum(['reporting_year', 'total_releases'])
+      .default('reporting_year')
+      .describe(
+        'Sort order: reporting_year (default, newest first) or total_releases (highest combined on-site + off-site total first; excludes gram-reported N150 when mixed with pound-reported chemicals).',
+      ),
     limit: limitSchema({ cap: SEARCH_CAP, defaultLimit: 25, noun: 'release records' }),
     offset: offsetSchema('release records'),
     include_release_breakdown: z
       .boolean()
       .default(false)
       .describe(
-        'Add on-site releases by medium (air, water, land, underground injection) and their total to each record. Costs up to three extra upstream requests, made side by side, which can add about 20 seconds when EPA has not cached them.',
+        'Add on-site releases by medium (air, water, land, underground injection) to each Form R record from the same upstream row.',
       ),
   }),
 
@@ -109,7 +113,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
             ...triReleaseSchema.shape,
           })
           .describe(
-            'One facility-chemical-year record; per-medium releases and their total only with include_release_breakdown',
+            'One facility-chemical-year record; per-medium fields only with include_release_breakdown',
           ),
       )
       .describe('Matching TRI records'),
@@ -135,7 +139,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
       .string()
       .optional()
       .describe(
-        'Present when a punctuated county or chemical_name filter hit its read limit first, so more matches may exist.',
+        'Present when a punctuated filter hit its read limit or total_releases excluded gram-reported dioxin (N150).',
       ),
   },
   enrichmentTrailer: {
@@ -146,7 +150,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
   },
 
   errors: [
-    invalidStateError,
+    invalidPostalStateError,
     {
       reason: 'unmatchable_filter',
       code: JsonRpcErrorCode.ValidationError,
@@ -165,7 +169,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
   ],
 
   async handler(input, ctx) {
-    const { state, notice: stateNotice } = normalizeState(input.state);
+    const { state, notice: stateNotice } = normalizePostalState(input.state);
     const { limit, notice: limitNotice } = clampLimit(input.limit, SEARCH_CAP, {
       tool: 'epa_tri_search_releases',
     });
@@ -175,11 +179,12 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
       state,
       year: input.year,
       county: input.county,
+      sortBy: input.sort_by,
       offset: input.offset,
       includeReleaseBreakdown: input.include_release_breakdown,
     });
 
-    const county = input.county === undefined ? undefined : bareCountyName(input.county);
+    const county = input.county === undefined ? undefined : stripCountySuffix(input.county);
     const chemicalName = input.chemical_name?.trim();
     const chemicalId = normalizeChemicalId(input.chemical_id);
     const page = await getDmapService().searchTriReleases(
@@ -189,6 +194,7 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
         ...(input.year !== undefined && { year: input.year }),
         ...(chemicalId && { chemicalId }),
         ...(chemicalName && { chemicalName }),
+        ...(input.sort_by === 'total_releases' && { sortBy: input.sort_by }),
         offset: input.offset,
         limit,
         includeReleaseBreakdown: input.include_release_breakdown,
@@ -199,12 +205,21 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
 
     ctx.log.info('epa_tri_search_releases completed', { count: releases.length });
     // include_release_breakdown adds fields to each record but never changes which records match.
+    const countyQualifier = county ? placeVariantQualifier(county) : undefined;
     echoQuery(ctx, [
       equalsTerm('state', state),
-      county && containsTerm('county', county),
-      equalsTerm('year', input.year ?? 'all, newest first'),
+      county &&
+        containsTerm(
+          'county',
+          countyQualifier ? `${county.toUpperCase()}, ${countyQualifier}` : county.toUpperCase(),
+        ),
+      equalsTerm(
+        'year',
+        input.year ?? (input.sort_by === 'total_releases' ? 'all' : 'all, newest first'),
+      ),
       chemicalId && equalsTerm('chemical_id', chemicalId),
       chemicalName && containsTerm('chemical_name', chemicalName),
+      input.sort_by === 'total_releases' && equalsTerm('sort_by', 'total_releases'),
     ]);
     if (page.nextOffset !== undefined) {
       ctx.enrich({
@@ -222,6 +237,13 @@ export const triSearchReleasesTool = tool('epa_tri_search_releases', {
           releases: [],
           state,
           message: `No TRI releases found at offset ${input.offset}${pastEndSuffix(page.nextOffset, 'search', 'records')}`,
+        };
+      }
+      if (page.nextOffset !== undefined) {
+        return {
+          releases: [],
+          state,
+          message: earlyStopEmptyMessage('TRI releases matched', page.nextOffset),
         };
       }
       const hints = triEmptyResultHints({ year: input.year, chemicalName, chemicalId });

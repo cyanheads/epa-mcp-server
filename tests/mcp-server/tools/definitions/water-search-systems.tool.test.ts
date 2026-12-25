@@ -16,7 +16,8 @@ import { expectInvalidState, textOf } from '../../../helpers.js';
 const mockSearchWaterSystems = vi.fn();
 const mockFindCurrentSdwViolators = vi.fn();
 
-vi.mock('@/services/dmap/dmap-service.js', () => ({
+vi.mock('@/services/dmap/dmap-service.js', async (importActual) => ({
+  ...(await importActual<typeof import('@/services/dmap/dmap-service.js')>()),
   getDmapService: () => ({
     searchWaterSystems: mockSearchWaterSystems,
     getTriReleases: vi.fn(),
@@ -155,7 +156,7 @@ describe('waterSearchSystemsTool', () => {
     expect(mockSearchWaterSystems).not.toHaveBeenCalled();
   });
 
-  it('throws no_geographic_filter when neither state nor zip_code provided', async () => {
+  it('throws no_geographic_filter when none of state, zip_code, or name is provided', async () => {
     const ctx = createMockContext({ errors: waterSearchSystemsTool.errors });
     const input = waterSearchSystemsTool.input.parse({ has_violation: true });
     await expect(waterSearchSystemsTool.handler(input, ctx)).rejects.toMatchObject({
@@ -164,10 +165,14 @@ describe('waterSearchSystemsTool', () => {
   });
 
   it.each(['', '  '])(
-    'throws no_geographic_filter when state and zip_code are blank (%j)',
+    'throws no_geographic_filter when state, zip_code, and name are blank (%j)',
     async (blank) => {
       const ctx = createMockContext({ errors: waterSearchSystemsTool.errors });
-      const input = waterSearchSystemsTool.input.parse({ state: blank, zip_code: blank });
+      const input = waterSearchSystemsTool.input.parse({
+        state: blank,
+        zip_code: blank,
+        name: blank,
+      });
       await expect(waterSearchSystemsTool.handler(input, ctx)).rejects.toMatchObject({
         data: { reason: 'no_geographic_filter' },
       });
@@ -175,7 +180,11 @@ describe('waterSearchSystemsTool', () => {
   );
 
   describe('county served', () => {
-    it.each([{ county: 'King' }, { county: 'King', zip_code: '98104' }])(
+    it.each([
+      { county: 'King' },
+      { county: 'King', zip_code: '98104' },
+      { county: 'King', name: 'Seattle' },
+    ])(
       'fails %j without state as county_requires_state, naming state, before any request',
       async (args) => {
         const call = await runToolContract(waterSearchSystemsTool, args);
@@ -191,15 +200,33 @@ describe('waterSearchSystemsTool', () => {
       },
     );
 
-    it.each(['King', 'KING', 'king', ' King County ', 'king parish'])(
-      'sends county %j as the bare uppercase name and echoes it as an exact match',
-      async (county) => {
+    it.each([
+      ['King', 'King'],
+      ['KING', 'KING'],
+      ['king', 'king'],
+      [' King County ', 'King'],
+      ['king parish', 'king'],
+    ])(
+      'sends county %j with suffix stripped preserving casing (%j) and echoes it as an uppercase exact match',
+      async (county, sentCounty) => {
         mockSearchWaterSystems.mockResolvedValue({ items: [seattleWaterSystem] });
         const call = await runToolContract(waterSearchSystemsTool, { state: 'wa', county });
-        expect(serviceParams()).toEqual({ state: 'WA', county: 'KING', offset: 0, limit: 25 });
+        expect(serviceParams()).toEqual({ state: 'WA', county: sentCounty, offset: 0, limit: 25 });
         expect(call.structuredContent).toMatchObject({ effectiveQuery: 'state=WA; county=KING' });
       },
     );
+
+    it('preserves camelCase for DuPage County and echoes variant qualifier in effectiveQuery', async () => {
+      mockSearchWaterSystems.mockResolvedValue({ items: [seattleWaterSystem] });
+      const call = await runToolContract(waterSearchSystemsTool, {
+        state: 'IL',
+        county: 'DuPage County',
+      });
+      expect(serviceParams()).toEqual({ state: 'IL', county: 'DuPage', offset: 0, limit: 25 });
+      expect(call.structuredContent).toMatchObject({
+        effectiveQuery: 'state=IL; county=DUPAGE, matching spacing/punctuation variants',
+      });
+    });
 
     it('reads a blank county as omitted', async () => {
       mockSearchWaterSystems.mockResolvedValue({ items: [seattleWaterSystem] });
@@ -209,20 +236,117 @@ describe('waterSearchSystemsTool', () => {
     });
 
     it.each([
-      ['unmatchable_filter', 'Include a letter or digit in county'],
-      ['filter_too_long', "Shorten county to the county's name alone"],
-    ])('carries the service reason %s with its declared recovery', async (reason, hint) => {
-      mockSearchWaterSystems.mockRejectedValue(
-        validationError('DMAP cannot carry it.', { reason }),
-      );
-      const call = await runToolContract(waterSearchSystemsTool, { state: 'WA', county: '...' });
+      [
+        'unmatchable_filter',
+        'Include a letter or digit in county or name',
+        { state: 'WA', county: '...' },
+      ],
+      ['unmatchable_filter', 'Include a letter or digit in county or name', { name: '...' }],
+      [
+        'filter_too_long',
+        'Shorten county or name to a distinctive part of it',
+        { state: 'WA', county: '...' },
+      ],
+      [
+        'filter_too_long',
+        'Shorten county or name to a distinctive part of it',
+        { name: 'a'.repeat(4050) },
+      ],
+    ])(
+      'carries the service reason %s with its declared recovery for %j',
+      async (reason, hint, args) => {
+        mockSearchWaterSystems.mockRejectedValue(
+          validationError('DMAP cannot carry it.', { reason }),
+        );
+        const call = await runToolContract(waterSearchSystemsTool, args);
+        expect(call.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason, recovery: { hint: expect.stringContaining(hint) } },
+          },
+        });
+        expect(textOf(call.content)).toContain(hint);
+      },
+    );
+  });
+
+  describe('name filter', () => {
+    const flintSystem = {
+      pwsid: 'MI0002310',
+      name: 'FLINT, CITY OF',
+      state: 'MI',
+      city: 'FLINT',
+      zip: '48502',
+      type: 'CWS',
+      populationServed: 81252,
+      primarySourceCode: 'SWP',
+      isActive: true,
+    };
+
+    it('searches by name alone, trims it, and echoes name contains on both surfaces', async () => {
+      mockSearchWaterSystems.mockResolvedValue({ items: [flintSystem], totalCount: 1 });
+      const call = await runToolContract(waterSearchSystemsTool, { name: '  Flint  ' });
+      expect(call.isError).toBeFalsy();
+      expect(serviceParams()).toEqual({ name: 'Flint', offset: 0, limit: 25 });
       expect(call.structuredContent).toMatchObject({
-        error: {
-          code: JsonRpcErrorCode.ValidationError,
-          data: { reason, recovery: { hint: expect.stringContaining(hint) } },
-        },
+        systems: [flintSystem],
+        totalCount: 1,
+        effectiveQuery: 'name contains Flint',
       });
-      expect(textOf(call.content)).toContain(hint);
+      const text = textOf(call.content);
+      expect(text).toContain('FLINT, CITY OF');
+      expect(text).toContain('MI0002310');
+      expect(text).toContain('`name contains Flint`');
+    });
+
+    it('reads a blank name as omitted when another scope filter is given', async () => {
+      mockSearchWaterSystems.mockResolvedValue({ items: [seattleWaterSystem] });
+      const call = await runToolContract(waterSearchSystemsTool, { state: 'WA', name: '   ' });
+      expect(call.isError).toBeFalsy();
+      expect(serviceParams()).toEqual({ state: 'WA', offset: 0, limit: 25 });
+      expect(call.structuredContent).toMatchObject({ effectiveQuery: 'state=WA' });
+    });
+
+    it('rejects a name over 4,094 chars at the schema before any service call', async () => {
+      const call = await runToolContract(waterSearchSystemsTool, { name: 'a'.repeat(4095) });
+      expect(call.isError).toBe(true);
+      expect(call.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(mockSearchWaterSystems).not.toHaveBeenCalled();
+    });
+
+    it('guides an empty name-only search toward a single distinctive word or state/zip_code', async () => {
+      mockSearchWaterSystems.mockResolvedValue({ items: [], totalCount: 0 });
+      const call = await runToolContract(waterSearchSystemsTool, { name: 'City of Flint' });
+      const structured = call.structuredContent as { message: string; effectiveQuery: string };
+      expect(structured.effectiveQuery).toBe('name contains City of Flint');
+      expect(structured.message).toBe(
+        'No water systems found. Try one distinctive word from the system name, or search by state or zip_code.',
+      );
+      expect(structured.message).not.toContain('City of Flint');
+      expect(textOf(call.content)).toContain(structured.message);
+    });
+
+    it('suggests shortening or removing name on an empty scoped search', async () => {
+      mockSearchWaterSystems.mockResolvedValue({ items: [], totalCount: 0 });
+      const call = await runToolContract(waterSearchSystemsTool, {
+        state: 'MI',
+        name: 'City of Flint',
+      });
+      const structured = call.structuredContent as { message: string };
+      expect(structured.message).toContain(
+        'Try one distinctive word from the system name, or remove name to widen the search.',
+      );
+      expect(structured.message).not.toContain('City of Flint');
+    });
+
+    it('describes registered SDWIS names in name input and mentions name in notice', () => {
+      const nameDesc = waterSearchSystemsTool.input.shape.name.description ?? '';
+      expect(nameDesc).toContain('FLINT, CITY OF');
+      expect(nameDesc).toMatch(/one distinctive word/i);
+      const noticeDesc = waterSearchSystemsTool.enrichment?.notice?.description ?? '';
+      expect(noticeDesc).toContain('name');
     });
   });
 
@@ -382,16 +506,17 @@ describe('waterSearchSystemsTool', () => {
         state: 'wa',
         zip_code: '98104-3122',
         county: 'King County',
+        name: ' Seattle ',
         pws_type: 'non-transient',
         active_only: true,
         has_violation: true,
       });
       expect(call.structuredContent).toMatchObject({
         effectiveQuery:
-          'state=WA; zip_code begins with 98104; county=KING; pws_type=non-transient; active_only=true; has_violation=true, current SDWA violation per ECHO',
+          'state=WA; zip_code begins with 98104; county=KING; name contains Seattle; pws_type=non-transient; active_only=true; has_violation=true, current SDWA violation per ECHO',
       });
       expect(textOf(call.content)).toContain(
-        '`state=WA; zip_code begins with 98104; county=KING; pws_type=non-transient; active_only=true; has_violation=true, current SDWA violation per ECHO`',
+        '`state=WA; zip_code begins with 98104; county=KING; name contains Seattle; pws_type=non-transient; active_only=true; has_violation=true, current SDWA violation per ECHO`',
       );
     });
 
@@ -408,7 +533,7 @@ describe('waterSearchSystemsTool', () => {
         effectiveQuery: 'state=WY; has_violation=true, current SDWA violation per ECHO',
       });
       expect(structured.message).toBe(
-        'No water systems found. Remove has_violation to include systems without a current violation. Check the state code: tribal systems file under their EPA region code (01–10), not the state they sit in.',
+        'No water systems found. Remove has_violation to include systems without a current violation. Check the state code: tribal systems file under their EPA region code (01–10 or NN), not the state they sit in.',
       );
       expect(structured.message).not.toMatch(/WY|"/);
     });
@@ -478,11 +603,12 @@ describe('waterSearchSystemsTool', () => {
       expect(text).not.toMatch(/\bopen\b|active/i);
     });
 
-    it('tool description promises current violation status, county, and the PWSID chain', () => {
+    it('tool description promises current violation status, county, name, and the PWSID chain', () => {
       const { description } = waterSearchSystemsTool;
       expect(description).toMatch(/current SDWA violation/i);
       expect(description).not.toMatch(/open violation|active violation/i);
-      expect(description).toContain('by state, ZIP code, or county served');
+      expect(description).toContain('by state, ZIP code, county served, or system name');
+      expect(description).toContain('At least one of state, zip_code, or name is required.');
       expect(description).toContain(
         "Pass a returned pwsid as registry_id to epa_echo_get_facility for the system's drinking-water violations: contaminant, measured level, MCL, status, and enforcement actions.",
       );
@@ -526,7 +652,7 @@ describe('waterSearchSystemsTool', () => {
       expect(text).toContain('CURRENT VIOLATION');
     });
 
-    it('carries the notice beside the no-results message', async () => {
+    it('carries the notice beside the early-stop continuation message when offset=0 stops with nextOffset', async () => {
       mockSearchWaterSystems.mockImplementation((_params, ctx) => {
         ctx.enrich.notice(checkNotice);
         return Promise.resolve({ items: [], nextOffset: 1000 });
@@ -535,8 +661,14 @@ describe('waterSearchSystemsTool', () => {
         zip_code: '98104',
         has_violation: true,
       });
-      const structured = call.structuredContent as { message?: string; notice?: string };
-      expect(structured.message).toContain('No water systems found');
+      const structured = call.structuredContent as {
+        message?: string;
+        notice?: string;
+        nextOffset?: number;
+      };
+      expect(structured.nextOffset).toBe(1000);
+      expect(structured.message).toContain('offset 1000');
+      expect(structured.message).not.toContain('No water systems found.');
       expect(structured.notice).toBe(checkNotice);
     });
 

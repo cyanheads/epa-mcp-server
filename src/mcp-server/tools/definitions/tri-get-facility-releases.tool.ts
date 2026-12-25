@@ -17,6 +17,7 @@ import {
 import {
   clampLimit,
   continueGuidance,
+  earlyStopEmptyMessage,
   limitSchema,
   offsetSchema,
   pagingEnrichment,
@@ -31,16 +32,13 @@ import {
 import { triReleaseSchema } from '@/mcp-server/tri-release-schema.js';
 import { getDmapService } from '@/services/dmap/dmap-service.js';
 
-/**
- * Most filings one call returns: the always-on breakdown of a full page is one wave, three
- * side-by-side `doc_ctrl_num in` requests of 233 submissions (dmap-service BREAKDOWN_CONCURRENCY).
- */
+/** Most filings one call returns (kept at 699 to bound tri.tri_form_r_ez page payload size). */
 const LOOKUP_CAP = 699;
 
 export const triGetFacilityReleasesTool = tool('epa_tri_get_facility_releases', {
   title: 'Get TRI Chemical Releases for Facility',
   description:
-    'TRI: Query Toxic Release Inventory annual chemical release data for a specific facility. Returns per-chemical release records with chemical name, TRI chemical ID and CAS number, reporting year, on-site releases by medium (air, water, land, underground injection) and their total, and the Form R one-time release quantity, newest reporting year first; page through them with offset and nextOffset. Quantities are in pounds; dioxin and dioxin-like compounds, which TRI has facilities report in grams, are converted and marked with reportedUnit. TRI data lags ~18 months — the most recent available year is typically 2 years prior to the current calendar year. facility_id is the 15-character TRI facility ID: take it from the facilityId field of epa_tri_search_releases, or from the triFacilityIds of epa_echo_get_facility for a facility you already hold a Registry ID for. A 12-digit EPA Registry ID is a different identifier and fails validation.',
+    'TRI: Query Toxic Release Inventory annual chemical release data for a specific facility. Returns per-chemical release records with chemical name, TRI chemical ID and CAS number, reporting year, on-site releases by medium (air, water, land, underground injection), EPA on-site, off-site, and combined release totals, and the Form R one-time release quantity (Form A certifications carry formType "A" with quantities omitted), newest reporting year first; page through them with offset and nextOffset. Quantities are in pounds; dioxin and dioxin-like compounds (N150), which TRI has facilities report in grams, are converted and marked with reportedUnit. Reports for a year are due the following July 1; omit year for the newest available. facility_id is the 15-character TRI facility ID: take it from the facilityId field of epa_tri_search_releases, or from the triFacilityIds of epa_echo_get_facility for a facility you already hold a Registry ID for. A 12-digit EPA Registry ID is a different identifier and fails validation.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -54,7 +52,7 @@ export const triGetFacilityReleasesTool = tool('epa_tri_get_facility_releases', 
       .max(2030)
       .optional()
       .describe(
-        'Reporting year to retrieve. Omit for all available years, newest first. TRI data is typically available through ~2 years prior to the current year.',
+        'Reporting year to retrieve. Omit for all available years, newest first. Reports for a year are due the following July 1; omit year for the newest available.',
       ),
     chemical_name: chemicalNameSchema,
     chemical_id: triChemicalIdSchema,
@@ -163,6 +161,16 @@ export const triGetFacilityReleasesTool = tool('epa_tri_get_facility_releases', 
           releases: [],
           facilityId,
           message: `No TRI releases found for facility "${facilityId}" at offset ${input.offset}${pastEndSuffix(page.nextOffset, 'lookup', 'records')}`,
+        };
+      }
+      if (page.nextOffset !== undefined) {
+        return {
+          releases: [],
+          facilityId,
+          message: earlyStopEmptyMessage(
+            `TRI releases matched for facility "${facilityId}"`,
+            page.nextOffset,
+          ),
         };
       }
       const yearNote = input.year ? ` for year ${input.year}` : '';

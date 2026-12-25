@@ -3,6 +3,7 @@
  * @module tests/services/dmap/superfund-detail.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -17,6 +18,7 @@ import { answerAfter, hang, textOf } from '../../helpers.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 const rawSite = {
@@ -103,7 +105,7 @@ it('passes opt-in archived exclusion before administrative pagination', async ()
   expect(urls[0]).toContain('/archived_ind/equals/N/');
 });
 
-it('adds contaminants to the existing flat resource record', async () => {
+it('adds grouped contaminants and totals to the existing flat resource record', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
     Response.json(
       String(input).includes('envirofacts_contaminants')
@@ -131,12 +133,18 @@ it('adds contaminants to the existing flat resource record', async () => {
     contaminants: [
       {
         name: 'ARSENIC',
-        medium: 'Sediment',
-        operableUnit: '01',
-        action: 'Record of Decision',
-        typeCode: 'RO',
+        associations: [
+          {
+            medium: 'Sediment',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['01'],
+          },
+        ],
       },
     ],
+    contaminantsTotal: 1,
+    associationsTotal: 1,
   });
 });
 
@@ -155,42 +163,34 @@ function detailFetch(rows: unknown[], rawSites: unknown[] = [rawSite]) {
   return urls;
 }
 
-it.each([0, 100, 200, 202, 301])(
-  'exhausts %s rows including complete pages, past-end, and duplicate associations',
+it.each([0, 1, 10_000, 10_001, 20_000])(
+  'exhausts %s rows across 10,000-row sorted pages including exact page boundaries',
   async (count) => {
     const rows = Array.from({ length: count }, (_, index) => ({
       preferred_contaminant_name: 'ARSENIC',
-      media_name: index < 100 ? 'Sediment' : 'Groundwater',
-      operable_unit_num: '01',
-      action_name: index < 200 ? 'Record of Decision' : 'Removal',
+      media_name: index < 10_000 ? 'Sediment' : 'Groundwater',
+      operable_unit_num: String(index).padStart(5, '0'),
+      action_name: 'Record of Decision',
       type_code: 'RO',
       seq: 1,
     }));
     const urls = detailFetch(rows);
     const result = await makeService().getSuperfundSite('0200048', createMockContext());
     expect(result.site).toEqual(site);
-    expect(result.contaminants).toHaveLength(count);
-    expect(result.contaminants).toEqual(
-      rows.map((row) => ({
-        name: 'ARSENIC',
-        medium: row.media_name,
-        operableUnit: '01',
-        action: row.action_name,
-        typeCode: 'RO',
-      })),
-    );
+    expect(result.associationsTotal).toBe(count);
+    expect(result.contaminants).toHaveLength(count === 0 ? 0 : 1);
     const pages = urls.filter((url) => url.includes('envirofacts_contaminants'));
-    expect(pages).toHaveLength(Math.floor(count / 100) + 1);
+    expect(pages).toHaveLength(Math.floor(count / 10_000) + 1);
     for (const [index, url] of pages.entries()) {
       expect(url).toContain('/fk_site_id/equals/0200048/');
       expect(url).toContain(
-        `/sort/sems.envirofacts_contaminants.preferred_contaminant_name:asc,sems.envirofacts_contaminants.media_name:asc,sems.envirofacts_contaminants.operable_unit_num:asc,sems.envirofacts_contaminants.action_name:asc,sems.envirofacts_contaminants.type_code:asc,sems.envirofacts_contaminants.seq:asc/${index * 100 + 1}:${index * 100 + 100}/json`,
+        `/sort/sems.envirofacts_contaminants.preferred_contaminant_name:asc,sems.envirofacts_contaminants.media_name:asc,sems.envirofacts_contaminants.operable_unit_num:asc,sems.envirofacts_contaminants.action_name:asc,sems.envirofacts_contaminants.type_code:asc,sems.envirofacts_contaminants.seq:asc/${index * 10_000 + 1}:${index * 10_000 + 10_000}/json`,
       );
     }
   },
 );
 
-it('preserves sparse/null association values without inventing names or units', async () => {
+it('omits sparse/null/blank association values, preserves leading-zero OUs, and sorts absent last', async () => {
   detailFetch([
     {},
     {
@@ -200,15 +200,42 @@ it('preserves sparse/null association values without inventing names or units', 
       action_name: null,
       type_code: null,
     },
+    { preferred_contaminant_name: '   ', media_name: '', operable_unit_num: '   ' },
     { preferred_contaminant_name: '', media_name: 'Water', operable_unit_num: '00' },
+    { preferred_contaminant_name: null, type_code: 'RO' },
+    { preferred_contaminant_name: 'ARSENIC', action_name: 'Removal' },
+    {
+      preferred_contaminant_name: 'ARSENIC',
+      media_name: 'Soil',
+      operable_unit_num: '10',
+    },
+    {
+      preferred_contaminant_name: 'ARSENIC',
+      media_name: 'Soil',
+      operable_unit_num: '01',
+    },
   ]);
   const result = await runToolContract(superfundGetSiteTool, { site_id: '0200048' });
   expect(result.isError).toBeFalsy();
   expect(result.structuredContent).toEqual({
     site,
-    contaminants: [{}, {}, { name: '', medium: 'Water', operableUnit: '00' }],
+    contaminants: [
+      {
+        name: 'ARSENIC',
+        associations: [{ medium: 'Soil', operableUnits: ['01', '10'] }, { action: 'Removal' }],
+      },
+      {
+        associations: [{ medium: 'Water', operableUnits: ['00'] }, { typeCode: 'RO' }, {}],
+      },
+    ],
+    contaminantsTotal: 2,
+    associationsTotal: 6,
   });
-  expect(JSON.stringify(result.content)).not.toContain('undefined');
+  const text = textOf(result.content);
+  expect(text).not.toContain('undefined');
+  expect(text).not.toContain('()');
+  expect(text).toContain('- **ARSENIC**: Soil (OU 01, 10); Removal');
+  expect(text).toContain('- Unnamed contaminant: Water (OU 00); RO; details not recorded');
 });
 
 it('renders every raw site and association field literally on both tool surfaces', async () => {
@@ -254,12 +281,18 @@ it('renders every raw site and association field literally on both tool surfaces
     contaminants: [
       {
         name: special,
-        medium: 'Water',
-        operableUnit: '01',
-        action: 'Record of Decision',
-        typeCode: 'RO',
+        associations: [
+          {
+            medium: 'Water',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['01'],
+          },
+        ],
       },
     ],
+    contaminantsTotal: 1,
+    associationsTotal: 1,
   });
   const tokens = new MarkdownIt().parse(textOf(result.content), {});
   const inline = tokens.flatMap((token) => token.children ?? []);
@@ -290,7 +323,12 @@ it('renders every raw site and association field literally on both tool surfaces
 it('returns an existing site with no associations as success on both surfaces', async () => {
   detailFetch([]);
   const result = await runToolContract(superfundGetSiteTool, { site_id: '0200048' });
-  expect(result.structuredContent).toEqual({ site, contaminants: [] });
+  expect(result.structuredContent).toEqual({
+    site,
+    contaminants: [],
+    contaminantsTotal: 0,
+    associationsTotal: 0,
+  });
   expect(JSON.stringify(result.content)).toContain('No contaminant associations recorded');
 });
 
@@ -357,9 +395,11 @@ it.each([
         epaId: 'WA0002329803',
       },
       contaminants: [
-        { name: 'ARSENIC', medium: 'Sediment' },
-        { name: 'PCBS', medium: 'Sediment' },
+        { name: 'ARSENIC', associations: [{ medium: 'Sediment' }] },
+        { name: 'PCBS', associations: [{ medium: 'Sediment' }] },
       ],
+      contaminantsTotal: 2,
+      associationsTotal: 2,
     });
     const text = textOf(result.content);
     expect(text).toContain('**Site ID:** 1002020');
@@ -383,7 +423,12 @@ it.each(['WA0002329803', 'wa0002329803', '1002020'])(
     ).toMatchObject({
       siteId: '1002020',
       epaId: 'WA0002329803',
-      contaminants: [{ name: 'ARSENIC' }, { name: 'PCBS' }],
+      contaminants: [
+        { name: 'ARSENIC', associations: [{ medium: 'Sediment' }] },
+        { name: 'PCBS', associations: [{ medium: 'Sediment' }] },
+      ],
+      contaminantsTotal: 2,
+      associationsTotal: 2,
     });
     expect(urls.at(-1)).toContain('/fk_site_id/equals/1002020/');
   },
@@ -597,7 +642,7 @@ it('propagates cancellation during a later page without partial results or furth
     contaminants++;
     if (contaminants === 1)
       return Response.json(
-        Array.from({ length: 100 }, () => ({ preferred_contaminant_name: 'ARSENIC' })),
+        Array.from({ length: 10_000 }, () => ({ preferred_contaminant_name: 'ARSENIC' })),
       );
     controller.abort();
     init!.signal!.throwIfAborted();
@@ -690,9 +735,12 @@ it('retries a later contaminant page without duplicating the earlier page', asyn
     const url = String(input);
     urls.push(url);
     if (url.includes('envirofacts_site')) return Response.json([rawSite]);
-    if (url.endsWith('/1:100/json'))
+    if (url.endsWith('/1:10000/json'))
       return Response.json(
-        Array.from({ length: 100 }, () => ({ preferred_contaminant_name: 'ARSENIC' })),
+        Array.from({ length: 10_000 }, (_, i) => ({
+          preferred_contaminant_name: 'ARSENIC',
+          operable_unit_num: String(i).padStart(5, '0'),
+        })),
       );
     secondPageAttempts++;
     return secondPageAttempts === 1
@@ -702,8 +750,9 @@ it('retries a later contaminant page without duplicating the earlier page', asyn
   const pending = makeService().getSuperfundSite('0200048', createMockContext());
   await vi.runAllTimersAsync();
   const result = await pending;
-  expect(result.contaminants).toHaveLength(101);
-  expect(result.contaminants[100]).toEqual({ name: 'VANADIUM' });
+  expect(result.associationsTotal).toBe(10_001);
+  expect(result.contaminants).toHaveLength(2);
+  expect(result.contaminants[1]).toEqual({ name: 'VANADIUM', associations: [{}] });
   expect(secondPageAttempts).toBe(2);
   expect(urls).toHaveLength(4);
 });
@@ -729,4 +778,319 @@ it('fails malformed JSON once as a SerializationError through the real fetch/ret
   });
   expect(JSON.stringify(result.content)).toContain('EPA DMAP returned a response that is not JSON');
   expect(attempts).toBe(1);
+});
+
+it('groups, deduplicates 5-tuples, sorts deterministically, and formats compactly in one 10,000-row page', async () => {
+  const capturedRows = [
+    // Unsorted order + duplicate 5-tuple (Americium-241 Soil OU 32 with seq 80 and seq 106 from live 0403485)
+    {
+      preferred_contaminant_name: 'Americium-241',
+      media_name: 'Soil',
+      operable_unit_num: '32',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 80,
+    },
+    {
+      preferred_contaminant_name: 'Americium-241',
+      media_name: 'Soil',
+      operable_unit_num: '32',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 106,
+    },
+    // 1,1-DICHLOROETHENE live rows from 0403485 (7 rows, 4 associations, 4 OUs in Groundwater)
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Soil',
+      operable_unit_num: '01',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 1,
+    },
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Groundwater',
+      operable_unit_num: '59',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 109,
+    },
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Groundwater',
+      operable_unit_num: '27',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 20,
+    },
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Groundwater',
+      operable_unit_num: '32',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 92,
+    },
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Groundwater',
+      operable_unit_num: '31',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 125,
+    },
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Buildings/Structures',
+      operable_unit_num: '01',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 1,
+    },
+    {
+      preferred_contaminant_name: '1,1-DICHLOROETHENE',
+      media_name: 'Sludge',
+      operable_unit_num: '01',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 1,
+    },
+    // Multi-action + brackets from live 1002655
+    {
+      preferred_contaminant_name: 'BENZO[A]ANTHRACENE',
+      media_name: 'Sediment',
+      operable_unit_num: '01',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      seq: 1,
+    },
+    {
+      preferred_contaminant_name: 'BENZO[A]ANTHRACENE',
+      media_name: 'Sediment',
+      operable_unit_num: '01',
+      action_name: 'Explanation of Significant Differences',
+      type_code: 'EH',
+      seq: 1,
+    },
+  ];
+  const urls = detailFetch(capturedRows);
+  const result = await runToolContract(superfundGetSiteTool, { site_id: '0200048' });
+  expect(result.isError).toBeFalsy();
+  const contaminantUrls = urls.filter((u) => u.includes('envirofacts_contaminants'));
+  expect(contaminantUrls).toHaveLength(1);
+  expect(contaminantUrls[0]).toContain('/1:10000/json');
+
+  expect(result.structuredContent).toEqual({
+    site,
+    contaminants: [
+      {
+        name: '1,1-DICHLOROETHENE',
+        associations: [
+          {
+            medium: 'Buildings/Structures',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['01'],
+          },
+          {
+            medium: 'Groundwater',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['27', '31', '32', '59'],
+          },
+          {
+            medium: 'Sludge',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['01'],
+          },
+          {
+            medium: 'Soil',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['01'],
+          },
+        ],
+      },
+      {
+        name: 'Americium-241',
+        associations: [
+          {
+            medium: 'Soil',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['32'],
+          },
+        ],
+      },
+      {
+        name: 'BENZO[A]ANTHRACENE',
+        associations: [
+          {
+            medium: 'Sediment',
+            action: 'Explanation of Significant Differences',
+            typeCode: 'EH',
+            operableUnits: ['01'],
+          },
+          {
+            medium: 'Sediment',
+            action: 'Record of Decision',
+            typeCode: 'RO',
+            operableUnits: ['01'],
+          },
+        ],
+      },
+    ],
+    contaminantsTotal: 3,
+    associationsTotal: 10,
+  });
+
+  const text = textOf(result.content);
+  expect(text).toContain('## Contaminants (3; 10 associations)');
+  expect(text).toContain(
+    '- **1,1-DICHLOROETHENE**: Buildings/Structures (Record of Decision (RO); OU 01); Groundwater (Record of Decision (RO); OU 27, 31, 32, 59); Sludge (Record of Decision (RO); OU 01); Soil (Record of Decision (RO); OU 01)',
+  );
+  expect(text).toContain('Explanation of Significant Differences (EH); OU 01');
+  const tokens = new MarkdownIt().parse(text, {});
+  const inline = tokens.flatMap((t) => t.children ?? []);
+  expect(inline.some((t) => t.type === 'link_open' || t.type === 'html_inline')).toBe(false);
+  expect(
+    inline
+      .filter((t) => t.type === 'text')
+      .map((t) => t.content)
+      .join('\n'),
+  ).toContain('BENZO[A]ANTHRACENE');
+});
+
+it('pages grouped contaminants on epa_superfund_get_site across default, continuation, full, and past-end slices', async () => {
+  // 35 distinct chemicals, chemical 00 has 6 OUs (40 total distinct associations)
+  const rows = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      preferred_contaminant_name: 'CHEM-00',
+      media_name: 'Groundwater',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      operable_unit_num: String(i + 1).padStart(2, '0'),
+    })),
+    ...Array.from({ length: 34 }, (_, i) => ({
+      preferred_contaminant_name: `CHEM-${String(i + 1).padStart(2, '0')}`,
+      media_name: 'Soil',
+      action_name: 'Record of Decision',
+      type_code: 'RO',
+      operable_unit_num: '01',
+    })),
+  ];
+
+  // Default page (25 of 35)
+  detailFetch(rows);
+  const page1 = await runToolContract(superfundGetSiteTool, { site_id: '0200048' });
+  expect(page1.isError).toBeFalsy();
+  expect(page1.structuredContent).toMatchObject({
+    contaminantsTotal: 35,
+    associationsTotal: 40,
+    contaminantsNextOffset: 25,
+    truncated: true,
+  });
+  expect((page1.structuredContent as { contaminants: unknown[] }).contaminants).toHaveLength(25);
+  const page1Text = textOf(page1.content);
+  expect(page1Text).toContain('## Contaminants (1–25 of 35; 40 associations)');
+  expect(page1Text).toContain('**Next offset:** 25 (pass as contaminants_offset)');
+  expect(page1Text).toContain('Truncated');
+
+  // Second / final page (10 of 35)
+  detailFetch(rows);
+  const page2 = await runToolContract(superfundGetSiteTool, {
+    site_id: '0200048',
+    contaminants_offset: 25,
+  });
+  expect(page2.isError).toBeFalsy();
+  const sc2 = page2.structuredContent as Record<string, unknown>;
+  expect(sc2.contaminantsTotal).toBe(35);
+  expect(sc2.associationsTotal).toBe(40);
+  expect(sc2.contaminantsNextOffset).toBeUndefined();
+  expect(sc2.truncated).toBeUndefined();
+  expect(sc2.contaminants).toHaveLength(10);
+  expect(textOf(page2.content)).toContain('## Contaminants (26–35 of 35; 40 associations)');
+
+  // Uncapped larger limit returns all 35 in one call
+  detailFetch(rows);
+  const full = await runToolContract(superfundGetSiteTool, {
+    site_id: '0200048',
+    contaminants_limit: 200,
+  });
+  expect(full.isError).toBeFalsy();
+  const scFull = full.structuredContent as Record<string, unknown>;
+  expect(scFull.contaminants).toHaveLength(35);
+  expect(scFull.contaminantsTotal).toBe(35);
+  expect(scFull.associationsTotal).toBe(40);
+  expect(scFull.contaminantsNextOffset).toBeUndefined();
+  expect(scFull.truncated).toBeUndefined();
+  expect(textOf(full.content)).toContain('## Contaminants (35; 40 associations)');
+
+  // Offset past end
+  detailFetch(rows);
+  const pastEnd = await runToolContract(superfundGetSiteTool, {
+    site_id: '0200048',
+    contaminants_offset: 100,
+  });
+  expect(pastEnd.isError).toBeFalsy();
+  const scPast = pastEnd.structuredContent as Record<string, unknown>;
+  expect(scPast.contaminants).toEqual([]);
+  expect(scPast.contaminantsTotal).toBe(35);
+  expect(scPast.associationsTotal).toBe(40);
+  expect(scPast.contaminantsNextOffset).toBeUndefined();
+  expect(scPast.truncated).toBeUndefined();
+  expect(textOf(pastEnd.content)).toContain(
+    '## Contaminants (none on this page of 35; 40 associations)',
+  );
+});
+
+it('paginates >10,000 contaminant rows in 10,000-row sorted chunks without duplicates or drops', async () => {
+  const rows = Array.from({ length: 10_005 }, (_, i) => ({
+    preferred_contaminant_name: `CHEM-${String(Math.floor(i / 2)).padStart(5, '0')}`,
+    media_name: i % 2 === 0 ? 'Groundwater' : 'Soil',
+    operable_unit_num: '01',
+    action_name: 'Record of Decision',
+    type_code: 'RO',
+    seq: i + 1,
+  }));
+  const urls = detailFetch(rows);
+  const result = await makeService().getSuperfundSite('0200048', createMockContext());
+  const pages = urls.filter((u) => u.includes('envirofacts_contaminants'));
+  expect(pages).toHaveLength(2);
+  expect(pages[0]).toContain('/1:10000/json');
+  expect(pages[1]).toContain('/10001:20000/json');
+  expect(result.associationsTotal).toBe(10_005);
+  expect(result.contaminants).toHaveLength(5_003);
+});
+
+it.each(['true', 'false'])(
+  'keeps contaminants_limit uncapped when EPA_CLAMP_LIMITS=%s',
+  async (mode) => {
+    vi.resetModules();
+    vi.stubEnv('EPA_CLAMP_LIMITS', mode);
+    const { superfundGetSiteTool: freshTool } = await import(
+      '@/mcp-server/tools/definitions/superfund-get-site.tool.js'
+    );
+    const schema = freshTool.input.shape.contaminants_limit;
+    expect(schema.parse(undefined)).toBe(25);
+    expect(schema.parse(1_000_000)).toBe(1_000_000);
+    expect(schema.safeParse(0).success).toBe(false);
+    const json = z.toJSONSchema(schema, { io: 'input' }) as Record<string, unknown>;
+    expect(json.maximum ?? Number.MAX_SAFE_INTEGER).toBe(Number.MAX_SAFE_INTEGER);
+  },
+);
+
+it.each([
+  ['contaminants_limit 0', { site_id: '0200048', contaminants_limit: 0 }],
+  ['negative contaminants_offset', { site_id: '0200048', contaminants_offset: -1 }],
+])('rejects %s before any upstream request', async (_, args) => {
+  const fetchSpy = vi.spyOn(globalThis, 'fetch');
+  const result = await runToolContract(superfundGetSiteTool, args);
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.InvalidParams },
+  });
+  expect(fetchSpy).not.toHaveBeenCalled();
 });

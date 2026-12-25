@@ -1,20 +1,31 @@
 /**
- * @fileoverview Sparse SEMS contaminant association output shared by tool and resource.
+ * @fileoverview Grouped SEMS contaminant output schema shared by tool and resource.
  * @module mcp-server/superfund-contaminants-schema
  */
 import { z } from '@cyanheads/mcp-ts-core';
 
-/** All source association rows, without inferring exposure, concentrations, or current risk. */
+/** Deduplicated SEMS contaminant associations grouped by chemical, without inferring exposure or risk. */
 export const superfundContaminantsSchema = z
   .array(
     z
       .object({
         name: z.string().optional().describe('Preferred name'),
-        medium: z.string().optional().describe('Environmental medium'),
-        operableUnit: z.string().optional().describe('Leading zeros kept'),
-        action: z.string().optional().describe('EPA action'),
-        typeCode: z.string().optional().describe('SEMS action type code'),
+        associations: z
+          .array(
+            z
+              .object({
+                medium: z.string().optional().describe('Environmental medium'),
+                action: z.string().optional().describe('EPA action'),
+                typeCode: z.string().optional().describe('Action type code'),
+                operableUnits: z
+                  .array(z.string())
+                  .optional()
+                  .describe('Operable units, leading zeros kept'),
+              })
+              .describe('One medium/action context'),
+          )
+          .describe('Media and actions for this chemical'),
       })
-      .describe('One association; repeats are kept'),
+      .describe('One chemical'),
   )
-  .describe('Every SEMS contaminant association for the site');
+  .describe('Contaminants grouped by chemical');

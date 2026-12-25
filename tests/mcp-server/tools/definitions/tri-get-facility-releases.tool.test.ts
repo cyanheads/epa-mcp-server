@@ -87,7 +87,7 @@ describe('triGetFacilityReleasesTool', () => {
     expect(result.releases).toEqual([]);
     expect(result.facilityId).toBe('NOFACILITY00000');
     expect(result.message).toMatch(
-      /^No TRI releases found for facility "NOFACILITY00000"\. TRI data lags/,
+      /^No TRI releases found for facility "NOFACILITY00000"\. Reports for a year are due the following July 1; omit year for the newest available\./,
     );
   });
 
@@ -447,7 +447,7 @@ describe('triGetFacilityReleasesTool', () => {
     expect(parse('x'.repeat(4094))).toBe(true);
     expect(parse('x'.repeat(4095))).toBe(false);
     expect(triGetFacilityReleasesTool.input.shape.chemical_name.description).toContain(
-      'matched as written',
+      'Latin accents, curly quotes, Unicode dashes, and repeated spaces are folded',
     );
   });
 
@@ -616,6 +616,26 @@ describe('triGetFacilityReleasesTool', () => {
       expect(structured).not.toHaveProperty('truncated');
     });
 
+    it('returns an early-stop continuation message instead of No TRI releases found when offset=0 stops with nextOffset', async () => {
+      mockGetTriReleases.mockResolvedValue({ items: [], nextOffset: 300 });
+
+      const call = await runToolContract(triGetFacilityReleasesTool, {
+        facility_id: '98101WA0001234X',
+        chemical_name: 'C.I.',
+      });
+
+      const structured = call.structuredContent as {
+        releases: unknown[];
+        message: string;
+        nextOffset: number;
+      };
+      expect(structured.releases).toEqual([]);
+      expect(structured.nextOffset).toBe(300);
+      expect(structured.message).not.toContain('No TRI releases found');
+      expect(structured.message).toContain('offset 300');
+      expect(textOf(call.content)).toContain(structured.message);
+    });
+
     it('stays a lookup: no effectiveQuery echo', async () => {
       mockGetTriReleases.mockResolvedValue({ items: [benzeneRelease] });
 
@@ -630,12 +650,15 @@ describe('triGetFacilityReleasesTool', () => {
     });
   });
 
-  describe('release totals', () => {
-    it('carries the one-time quantity and the on-site total on both surfaces', async () => {
+  describe('release totals, range estimates, and Form A', () => {
+    it('carries the on-site, off-site, combined totals, range flag, and one-time quantity on both surfaces', async () => {
       const release = {
         ...fullBreakdownRelease,
         oneTimeReleaseInLbs: 25,
         totalOnSiteReleasesInLbs: 108600,
+        offSiteReleasesInLbs: 1400,
+        totalReleasesInLbs: 110000,
+        includesRangeEstimate: true,
       };
       mockGetTriReleases.mockResolvedValue({ items: [release] });
 
@@ -646,21 +669,60 @@ describe('triGetFacilityReleasesTool', () => {
       expect((call.structuredContent as { releases: unknown[] }).releases).toEqual([release]);
       const text = textOf(call.content);
       expect(text).toContain('**Total On-Site Releases:** 108,600 lbs');
+      expect(text).toContain('**Off-Site Releases:** 1,400 lbs');
+      expect(text).toContain('**Total Releases:** 110,000 lbs');
+      expect(text).toContain(
+        '**Includes Range Estimate:** Yes (at least one on-site medium reported as a range code; totals use EPA midpoint)',
+      );
       expect(text).toContain('**One-Time Release:** 25 lbs');
     });
 
-    it('describes the fields without calling the media routine or the tool a ranking', () => {
+    it('renders Form A certification without any quantity lines on both surfaces', async () => {
+      const formA = {
+        facilityId: '9890WYKMXX1EIST',
+        chemicalName: 'Xylene (mixed isomers)',
+        chemicalId: '0001330207',
+        casNumber: '1330-20-7',
+        reportingYear: 2023,
+        formType: 'A' as const,
+      };
+      mockGetTriReleases.mockResolvedValue({ items: [formA] });
+
+      const call = await runToolContract(triGetFacilityReleasesTool, {
+        facility_id: '9890WYKMXX1EIST',
+      });
+
+      expect((call.structuredContent as { releases: unknown[] }).releases).toEqual([formA]);
+      const text = textOf(call.content);
+      expect(text).toContain(
+        '**Form Type:** Form A (certification only; release quantities not reported)',
+      );
+      expect(text).not.toMatch(/Releases:|One-Time Release|Includes Range Estimate/);
+    });
+
+    it('describes totals, range estimates, Form A, and the July 1 reporting schedule', () => {
       const item = triGetFacilityReleasesTool.output.shape.releases.element.shape;
-      expect(item).not.toHaveProperty('totalReleasesInLbs');
       expect(item.oneTimeReleaseInLbs.description).toContain('already counted');
       expect(item.totalOnSiteReleasesInLbs.description).toContain('midpoint');
+      expect(item.offSiteReleasesInLbs.description).toContain('off-site');
+      expect(item.totalReleasesInLbs.description).toContain('on-site + off-site');
+      expect(item.includesRangeEstimate.description).toContain('range code');
+      expect(item.formType.description).toContain('Form A');
+      expect(triGetFacilityReleasesTool.description).toContain(
+        'Reports for a year are due the following July 1; omit year for the newest available.',
+      );
+      expect(triGetFacilityReleasesTool.input.shape.year.description).toContain(
+        'Reports for a year are due the following July 1; omit year for the newest available.',
+      );
       for (const text of [
         triGetFacilityReleasesTool.description,
+        triGetFacilityReleasesTool.input.shape.year.description ?? '',
         ...Object.values(item).map((field) => field.description ?? ''),
       ]) {
         expect(text).not.toMatch(/routine/i);
         expect(text).not.toMatch(/top (polluters|emitters)/i);
         expect(text).not.toContain('NOT the sum');
+        expect(text).not.toMatch(/lags\s+~?18|2\s+years\s+prior|two\s+years\s+behind/i);
       }
     });
   });

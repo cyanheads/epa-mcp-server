@@ -17,16 +17,15 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { type CallBudget, callBudget } from '@/services/call-budget.js';
-import { bareCountyName } from '@/services/county-name.js';
+import { stripCountySuffix } from '@/services/county-name.js';
 import type { SdwViolatorScope, WaterSystemType } from '@/services/echo/echo-service.js';
 import { EARTH_RADIUS_MILES, greatCircleMiles } from '@/services/great-circle.js';
 import { type Page, slicePage } from '@/services/page.js';
 import type {
   RawSdwisWaterSystem,
   RawSemsSite,
-  RawTriFacility,
-  RawTriReleaseQty,
-  RawTriReportingForm,
+  RawTriFormREz,
+  SuperfundContaminant,
   SuperfundSearchSite,
   SuperfundSite,
   SuperfundSiteDetail,
@@ -36,27 +35,198 @@ import type {
 } from './types.js';
 
 /**
- * One DMAP URL filter: `{column}/{operator}/{value}`. `literal` is set on a `contains` filter
- * whose value had characters replaced by DMAP's wildcard (containsFilter); rows must contain it.
- * `keep`, set with `literal`, replaces that containment check with its own test of the cell.
+ * One DMAP URL filter: `{column}/{operator}/{value}`. A checked filter (`literal`, `keep`,
+ * `matchKind`) is set on a `contains` filter whose value was wildcarded or shortened to a probe;
+ * `fetchMatchingRows` checks each returned row with `keep`, and `matchKind` selects the cap-stop
+ * notice wording.
  */
-type DmapFilter = {
-  column: string;
-  operator: string;
-  value: string;
-  literal?: string;
-  keep?: (cell: string) => boolean;
-};
+type DmapFilter =
+  | {
+      column: string;
+      operator: string;
+      value: string;
+      literal?: undefined;
+      keep?: undefined;
+      matchKind?: undefined;
+    }
+  | {
+      column: string;
+      operator: string;
+      value: string;
+      literal: string;
+      keep: (cell: string) => boolean;
+      matchKind: 'wildcard' | 'place' | 'whole-entry';
+    };
 
 /** A filter fetchMatchingRows checks each returned row against. */
-type CheckedFilter = DmapFilter & { literal: string };
+type CheckedFilter = Extract<DmapFilter, { literal: string }>;
 
-/** Whether `row` passes every checked filter: its `keep` test, or containing its literal text. */
+/**
+ * Fold DMAP text for local comparison: strips combining marks ONLY on ASCII Latin bases (keeping
+ * Greek α, β, γ, ω and other non-Latin scripts distinct), folds curly single/double quotes and
+ * Unicode dashes to ASCII equivalents, collapses repeated whitespace to single spaces, trims, and
+ * lowercases. Linear in text length.
+ */
+export function foldDmapText(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/([A-Za-z])\p{Mn}+/gu, '$1')
+    .normalize('NFC')
+    .replace(/[\u2018\u2019\u201B\u02BC]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Tokenize folded DMAP text into alphanumeric runs with word-level canonicalization of
+ * Saint/St./St → st and Sainte/Ste./Ste → ste. Linear in text length.
+ */
+function placeNameTokens(text: string): string[] {
+  const folded = foldDmapText(text);
+  const tokens = folded.match(/[\p{L}\p{N}]+/gu);
+  if (!tokens) return [];
+  return tokens.map((token) => (token === 'saint' ? 'st' : token === 'sainte' ? 'ste' : token));
+}
+
+/**
+ * Canonical key for DMAP place-name matching: folds accents/quotes/dashes/spaces, canonicalizes
+ * word-level Saint/St./St → st and Sainte/Ste./Ste → ste, and strips all spaces and punctuation.
+ * Linear in text length.
+ */
+export function placeNameKey(text: string): string {
+  return placeNameTokens(text).join('');
+}
+
+/**
+ * Check whether `cell` contains place-name `needleKey`. When the query opens with canonicalized
+ * `st` or `ste`, the match must start at a token boundary in `cell` so "St. Louis" never matches
+ * "EAST LOUIS" or "LOUISIANA" and "St. Helena" never matches "WEST HELENA".
+ */
+function placeNameContains(cell: string, needleKey: string, requireTokenStart: boolean): boolean {
+  const cellTokens = placeNameTokens(cell);
+  if (cellTokens.length === 0) return false;
+  if (!requireTokenStart) return cellTokens.join('').includes(needleKey);
+  const starts = new Set<number>();
+  let offset = 0;
+  for (const token of cellTokens) {
+    starts.add(offset);
+    offset += token.length;
+  }
+  const joined = cellTokens.join('');
+  let pos = joined.indexOf(needleKey);
+  while (pos !== -1) {
+    if (starts.has(pos)) return true;
+    pos = joined.indexOf(needleKey, pos + 1);
+  }
+  return false;
+}
+
+/** Leading separate-word place prefixes dropped before DMAP probe extraction when >=4 letters remain. */
+const LEADING_WORD_PREFIX = /^(?:sainte?|ste?\.?|la|le|de|du|mc) /i;
+
+/** Leading camelCase place prefixes (lowercase second letter followed by uppercase third letter). */
+const LEADING_CAMEL_PREFIX = /^(?:[Ll][ae]|[Dd][eu]|[Mm]c)(?=[A-Z])/;
+
+/** Standalone saint words anywhere in a place name. */
+const SAINT_WORD_TOKEN = /^(?:sainte?|ste?\.?)$/i;
+
+/** Non-alphanumeric, non-space punctuation that can vary across EPA place-name spellings. */
+const PLACE_PUNCTUATION = /[^\p{L}\p{N} ]/u;
+
+/** Scan `text` once to find its longest Unicode letter run and total letter count. */
+function scanLetterRuns(text: string): { longest: string; totalLetters: number } {
+  let longest = '';
+  let longestLen = 0;
+  let totalLetters = 0;
+  const re = /\p{L}+/gu;
+  for (let match = re.exec(text); match !== null; match = re.exec(text)) {
+    const run = match[0];
+    const len = [...run].length;
+    totalLetters += len;
+    if (len > longestLen) {
+      longest = run;
+      longestLen = len;
+    }
+  }
+  return { longest, totalLetters };
+}
+
+/**
+ * Extract the DMAP `contains` probe for a county or city name after NFC normalization and space
+ * collapse. Drops a leading `Saint`/`St.`/`St`/`Sainte`/`Ste.`/`Ste`/`La`/`Le`/`De`/`Du`/`Mc`
+ * when >=4 letters remain and it is a separate word or (`La`/`Le`/`De`/`Du`/`Mc`) joined to an
+ * uppercase letter, then picks the longest letter run whenever a prefix was dropped, a saint word
+ * appears anywhere, or punctuation is present. Plain multi-word ASCII/accented names without
+ * prefixes or punctuation stay whole so they never overfetch unrelated places (e.g. "Doña Ana"
+ * sends "Do_a Ana", not "Do_a" which hits Sandoval County; "FAIRBANKS NORTH STAR" stays whole).
+ * Linear in text length.
+ */
+export function extractPlaceProbe(text: string): {
+  probe: string;
+  variantProbe: boolean;
+  saintKind?: 'st' | 'ste';
+} {
+  const normalized = normalizeDmapText(text);
+  const words = normalized.split(' ');
+  let saintKind: 'st' | 'ste' | undefined;
+  for (const word of words) {
+    if (SAINT_WORD_TOKEN.test(word)) {
+      saintKind = /^ste|^sainte/i.test(word) ? 'ste' : 'st';
+      break;
+    }
+  }
+
+  const prefixMatch = LEADING_WORD_PREFIX.exec(normalized) ?? LEADING_CAMEL_PREFIX.exec(normalized);
+  if (prefixMatch) {
+    const remainder = normalized.slice(prefixMatch[0].length);
+    const rem = scanLetterRuns(remainder);
+    if (rem.totalLetters >= 4) {
+      return {
+        probe: rem.longest,
+        variantProbe: true,
+        ...(saintKind && { saintKind }),
+      };
+    }
+  }
+
+  if (saintKind || PLACE_PUNCTUATION.test(normalized)) {
+    const all = scanLetterRuns(normalized);
+    if (all.longest.length > 0) {
+      return {
+        probe: all.longest,
+        variantProbe: true,
+        ...(saintKind && { saintKind }),
+      };
+    }
+    const digits = /\p{N}+/gu.exec(normalized);
+    return {
+      probe: digits ? digits[0] : normalized,
+      variantProbe: Boolean(digits),
+      ...(saintKind && { saintKind }),
+    };
+  }
+
+  return { probe: normalized, variantProbe: false };
+}
+
+/**
+ * Qualifier for `effectiveQuery` when a DMAP place filter expands St./Saint, Ste./Sainte, spacing,
+ * or punctuation variants; absent when the input matches straight through.
+ */
+export function placeVariantQualifier(text: string): string | undefined {
+  const { variantProbe, saintKind } = extractPlaceProbe(text);
+  if (!variantProbe) return undefined;
+  if (saintKind === 'st') return 'matching St./Saint and spacing variants';
+  if (saintKind === 'ste') return 'matching Ste./Sainte and spacing variants';
+  return 'matching spacing/punctuation variants';
+}
+
+/** Whether `row` passes every checked filter's local cell predicate. */
 function passesChecks(row: Record<string, unknown>, checked: CheckedFilter[]): boolean {
-  return checked.every((f) => {
-    const cell = String(row[f.column] ?? '');
-    return f.keep ? f.keep(cell) : cell.toLowerCase().includes(f.literal.toLowerCase());
-  });
+  return checked.every((f) => f.keep(String(row[f.column] ?? '')));
 }
 
 /**
@@ -86,28 +256,83 @@ function trimSlashes(value: string): string {
   return start === end ? value : value.slice(start, end);
 }
 
+/** Normalize a DMAP filter string to NFC with collapsed whitespace and edge slashes trimmed. */
+function normalizeDmapText(text: string): string {
+  return trimSlashes(text.normalize('NFC').replace(/\s+/g, ' ').trim()).trim();
+}
+
 /**
- * A `contains` filter DMAP can carry. Each character it cannot read literally becomes `_`, its
- * one-character wildcard, and `literal` keeps the text as given so fetchMatchingRows keeps only
- * the rows that contain it; a `_` the caller wrote is a wildcard too, so it gets the same pass.
- * Across all 860 TRI chemical names and every TRI county name, the wildcard form of a name
- * matches no other name; Superfund city names carry spelling variants (COEUR D ALENE beside
- * COEUR D'ALENE) that the exact pass drops.
+ * Convert a normalized string into a DMAP `contains` pattern: every character outside
+ * CONTAINS_LITERAL becomes `_`. Throws `unmatchable_filter` when no ASCII letter or digit remains.
  */
-function containsFilter(column: string, text: string): DmapFilter {
-  const value = trimSlashes(text);
-  const characters = Array.from(value);
+function toDmapContainsPattern(
+  text: string,
+  displayValue: string,
+): {
+  pattern: string;
+  wildcarded: boolean;
+} {
+  const characters = Array.from(text);
   if (characters.every((c) => CONTAINS_LITERAL.test(c))) {
-    return { column, operator: 'contains', value };
+    return { pattern: text, wildcarded: false };
   }
   const pattern = characters.map((c) => (CONTAINS_LITERAL.test(c) ? c : '_')).join('');
   if (!/[A-Za-z0-9]/.test(pattern)) {
     throw validationError(
-      `"${value}" has no letter or digit to search on. EPA's DMAP service matches text by its letters, digits, spaces, and hyphens.`,
-      { reason: 'unmatchable_filter', value },
+      `"${displayValue}" has no letter or digit to search on. EPA's DMAP service matches text by its letters, digits, spaces, and hyphens.`,
+      { reason: 'unmatchable_filter', value: displayValue },
     );
   }
-  return { column, operator: 'contains', value: pattern, literal: value };
+  return { pattern, wildcarded: true };
+}
+
+/**
+ * A `contains` filter DMAP can carry. Normalizes input to NFC and collapses repeated whitespace
+ * before replacing non-CONTAINS_LITERAL characters with `_`, DMAP's one-character wildcard, and
+ * sets `literal` so fetchMatchingRows keeps rows matching after Latin-accent, quote, dash, and
+ * whitespace folding (preserving literal `_`/`?` and Greek letters).
+ */
+function containsFilter(column: string, text: string): DmapFilter {
+  const value = normalizeDmapText(text);
+  const { pattern, wildcarded } = toDmapContainsPattern(value, value);
+  if (!wildcarded) {
+    return { column, operator: 'contains', value: pattern };
+  }
+  const foldedLiteral = foldDmapText(value);
+  return {
+    column,
+    operator: 'contains',
+    value: pattern,
+    literal: value,
+    matchKind: 'wildcard',
+    keep: (cell) => foldDmapText(cell).includes(foldedLiteral),
+  };
+}
+
+/**
+ * A `contains` filter for DMAP county/city place names (TRI `county`, Superfund `city`): extracts
+ * the place-name probe (prefix drop + longest letter run when variant-eligible), maps any non-ASCII
+ * letters to `_`, and checks returned rows with `placeNameContains`. Plain single-word or plain
+ * multi-word ASCII names stay on the single-request fast path.
+ */
+function placeContainsFilter(column: string, text: string): DmapFilter {
+  const value = normalizeDmapText(text);
+  const { probe, variantProbe } = extractPlaceProbe(value);
+  const { pattern, wildcarded } = toDmapContainsPattern(probe, value);
+  if (!variantProbe && !wildcarded) {
+    return { column, operator: 'contains', value: pattern };
+  }
+  const needleTokens = placeNameTokens(value);
+  const needleKey = needleTokens.join('');
+  const requireTokenStart = needleTokens[0] === 'st' || needleTokens[0] === 'ste';
+  return {
+    column,
+    operator: 'contains',
+    value: pattern,
+    literal: value,
+    matchKind: variantProbe ? 'place' : 'wildcard',
+    keep: (cell) => placeNameContains(cell, needleKey, requireTokenStart),
+  };
 }
 
 /**
@@ -132,7 +357,7 @@ function exactFilter(filter: DmapFilter): DmapFilter {
   return exact;
 }
 
-/** The tri.tri_reporting_form filters the TRI tools share: year, exact chemical ID, chemical name. */
+/** The tri.tri_form_r_ez filters the TRI tools share: year, exact chemical ID, chemical name. */
 function triFormFilters(params: {
   year?: number | undefined;
   chemicalId?: string | undefined;
@@ -163,6 +388,8 @@ const EXACT_TEXT_MAX_PAGES = 3;
 
 /** The rows fetchMatchingRows kept, each with its zero-based upstream position. */
 interface MatchedRows<T> {
+  /** Wildcard-scan notice when the walk stopped short of `wanted`; absent otherwise. */
+  notice?: string;
   positions: number[];
   rows: T[];
   /** Upstream position where the read stopped; absent when DMAP ran out of rows first. */
@@ -178,19 +405,26 @@ const DMAP_REQUEST_LINE_LIMIT = 4094;
  */
 const DMAP_UNCOUNTED_BYTES = 11;
 
-/** One DMAP sort key. `column` is table-qualified (`tri.tri_reporting_form.reporting_year`). */
+/** One DMAP sort key. `column` is table-qualified (`tri.tri_form_r_ez.reporting_year`). */
 type DmapSortKey = { column: string; direction: 'asc' | 'desc' };
 
 /**
  * Newest reporting year first, then submission number, so a row range pages deterministically.
- * Every TRI form read sends it, a single-year one included, so paging rests on the unique
- * doc_ctrl_num rather than DMAP's unsorted order. Keys must be table-qualified: DMAP resolves a
- * bare column against the first table of a join (`reporting_year` there is HTTP 500). Without the
- * doc_ctrl_num tiebreak, AK rows `1:50` and `51:100` shared 36 records.
+ * Every reporting-year-ordered TRI read sends it, a single-year one included, so paging rests on
+ * the unique doc_ctrl_num rather than DMAP's unsorted order.
  */
 const NEWEST_FIRST: DmapSortKey[] = [
-  { column: 'tri.tri_reporting_form.reporting_year', direction: 'desc' },
-  { column: 'tri.tri_reporting_form.doc_ctrl_num', direction: 'asc' },
+  { column: 'tri.tri_form_r_ez.reporting_year', direction: 'desc' },
+  { column: 'tri.tri_form_r_ez.doc_ctrl_num', direction: 'asc' },
+];
+
+/**
+ * Highest combined on-site + off-site release total first, then submission number, for
+ * `sort_by: "total_releases"` ranking on tri.tri_form_r_ez.
+ */
+const BY_TOTAL_RELEASES: DmapSortKey[] = [
+  { column: 'tri.tri_form_r_ez.total_on_off_site_release', direction: 'desc' },
+  { column: 'tri.tri_form_r_ez.doc_ctrl_num', direction: 'asc' },
 ];
 
 /**
@@ -209,7 +443,7 @@ const CONTAMINANT_ORDER: DmapSortKey[] = [
   'type_code',
   'seq',
 ].map((column) => ({ column: `sems.envirofacts_contaminants.${column}`, direction: 'asc' }));
-const CONTAMINANT_PAGE_ROWS = 100;
+const CONTAMINANT_PAGE_ROWS = 10_000;
 const contaminantRowsSchema = z.array(
   z.object({
     preferred_contaminant_name: z.string().nullish(),
@@ -220,18 +454,106 @@ const contaminantRowsSchema = z.array(
   }),
 );
 
-/**
- * Request-line budget for a batched `in` list, under DMAP_REQUEST_LINE_LIMIT. DMAP counts 11 bytes
- * fewer than the client sends, and the budget leaves a further ~300 bytes of margin.
- */
-const IN_LIST_REQUEST_LINE_BUDGET = 3800;
+/** Trim an optional SEMS string field, omitting null, undefined, and blank values. */
+function nonBlankContaminantField(value: string | null | undefined): string | undefined {
+  if (value == null) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Deterministic ascending code-unit comparator with absent values sorted last. */
+function compareOptionalText(a: string | undefined, b: string | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return 1;
+  if (b === undefined) return -1;
+  return a < b ? -1 : 1;
+}
 
 /**
- * Breakdown chunks in flight at once. An uncached tri.tri_release_qty request takes ~18 s however
- * many submissions it names, so chunks run side by side: a page at the TRI tools' 699-record cap
- * makes at most three chunks of 233 thirteen-digit submissions, one wave; 700 would make four.
+ * Deduplicate raw SEMS contaminant rows on their 5-tuple (name, medium, action, typeCode,
+ * operableUnit), group by chemical and (medium, action, typeCode), and sort ascending with
+ * absent values last.
  */
-const BREAKDOWN_CONCURRENCY = 3;
+function groupContaminants(rows: z.infer<typeof contaminantRowsSchema>): {
+  contaminants: SuperfundContaminant[];
+  associationsTotal: number;
+} {
+  const seenTuples = new Set<string>();
+  const byChemical = new Map<
+    string | undefined,
+    Map<
+      string,
+      {
+        medium?: string;
+        action?: string;
+        typeCode?: string;
+        operableUnits: Set<string>;
+      }
+    >
+  >();
+
+  for (const row of rows) {
+    const name = nonBlankContaminantField(row.preferred_contaminant_name);
+    const medium = nonBlankContaminantField(row.media_name);
+    const action = nonBlankContaminantField(row.action_name);
+    const typeCode = nonBlankContaminantField(row.type_code);
+    const operableUnit = nonBlankContaminantField(row.operable_unit_num);
+
+    const tupleKey = JSON.stringify([
+      name ?? null,
+      medium ?? null,
+      action ?? null,
+      typeCode ?? null,
+      operableUnit ?? null,
+    ]);
+    if (seenTuples.has(tupleKey)) continue;
+    seenTuples.add(tupleKey);
+
+    let assocMap = byChemical.get(name);
+    if (!assocMap) {
+      assocMap = new Map();
+      byChemical.set(name, assocMap);
+    }
+    const assocKey = JSON.stringify([medium ?? null, action ?? null, typeCode ?? null]);
+    let assoc = assocMap.get(assocKey);
+    if (!assoc) {
+      assoc = {
+        ...(medium !== undefined && { medium }),
+        ...(action !== undefined && { action }),
+        ...(typeCode !== undefined && { typeCode }),
+        operableUnits: new Set(),
+      };
+      assocMap.set(assocKey, assoc);
+    }
+    if (operableUnit !== undefined) assoc.operableUnits.add(operableUnit);
+  }
+
+  const contaminants: SuperfundContaminant[] = [...byChemical.entries()]
+    .sort(([a], [b]) => compareOptionalText(a, b))
+    .map(([name, assocMap]) => ({
+      ...(name !== undefined && { name }),
+      associations: [...assocMap.values()]
+        .sort(
+          (a, b) =>
+            compareOptionalText(a.medium, b.medium) ||
+            compareOptionalText(a.action, b.action) ||
+            compareOptionalText(a.typeCode, b.typeCode),
+        )
+        .map((assoc) => {
+          const operableUnits = [...assoc.operableUnits].sort((a, b) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          );
+          return {
+            ...(assoc.medium !== undefined && { medium: assoc.medium }),
+            ...(assoc.action !== undefined && { action: assoc.action }),
+            ...(assoc.typeCode !== undefined && { typeCode: assoc.typeCode }),
+            ...(operableUnits.length > 0 && { operableUnits }),
+          };
+        }),
+    }));
+
+  return { contaminants, associationsTotal: seenTuples.size };
+}
 
 /** Non-broad Superfund proximity partitions in flight at once. */
 const PROXIMITY_CONCURRENCY = 3;
@@ -240,17 +562,14 @@ const PROXIMITY_CONCURRENCY = 3;
 const BROAD_PROXIMITY_CONCURRENCY = 8;
 
 /**
- * One budget for every DMAP request a service call chains — a TRI search and its breakdown chunks,
- * a ZIP's system read and its violation checks, every retry and backoff — so the call settles
- * under the 60 s request timeout of MCP SDK clients. An expiry names how to narrow the call.
+ * One budget for every DMAP request a service call chains — a ZIP's system read and its violation
+ * checks, Superfund proximity partitions, every retry and backoff — so the call settles under the
+ * 60 s request timeout of MCP SDK clients. An expiry names how to narrow the call.
  */
 const CALL_DEADLINE_MS = 50_000;
 
 const dmapBudget = (task: string, narrow: string) =>
   callBudget('DMAP', task, CALL_DEADLINE_MS, narrow);
-
-/** Max tri.tri_release_qty rows read per submission (live submissions carry about 10). */
-const RELEASE_QTY_ROWS_PER_SUBMISSION = 30;
 
 /** The HTTP/1.1 request line a GET of `url` sends: method, path and query, protocol. */
 function requestLineBytes(url: string): number {
@@ -298,8 +617,8 @@ function fitLimit(
 }
 
 /** Parse a numeric field, returning undefined if absent/NaN. */
-function parseNum(val: string | number | undefined): number | undefined {
-  if (val === undefined || val === null || val === '') return;
+function parseNum(val: string | number | null | undefined): number | undefined {
+  if (val == null || val === '') return;
   const n = Number(val);
   return Number.isNaN(n) ? undefined : n;
 }
@@ -311,23 +630,112 @@ function parseNum(val: string | number | undefined): number | undefined {
  * so structuredContent and text carry one value.
  */
 function roundQuantity(n: number): number {
-  return Number(n.toPrecision(12));
+  const rounded = Number(n.toPrecision(12));
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 /**
  * tri_chem_id of dioxin and dioxin-like compounds. EPA's TRI program has facilities report this
  * category in grams and every other chemical in pounds (TRI Basic Data Files documentation,
- * UNIT_OF_MEASURE). The reporting-form and release-quantity tables carry no unit column, so the
- * chemical ID is the marker on their rows (tri.tri_chem_info.unit_of_measure records Grams for
- * N150, the only gram-reported chemical).
+ * UNIT_OF_MEASURE). tri.tri_form_r_ez stores totals, air/water/land totals, uninj_*_tot_rel, and
+ * one_time_release_qty in grams for N150 (while water_release_1..3 and uninj_total_release are in
+ * pounds and are never read).
  */
 const GRAM_REPORTED_CHEM_ID = 'N150';
+
+/** Canonical TRI chemical name for N150, lowercased for contains-filter matching. */
+const DIOXIN_CHEMICAL_NAME = 'dioxin and dioxin-like compounds';
+
+/** Notice emitted when sort_by="total_releases" excludes N150 to avoid mixing grams with pounds. */
+const DIOXIN_SORT_EXCLUSION_NOTICE =
+  'Dioxin and dioxin-like compounds (N150) are excluded when sorting by total_releases because EPA stores them in grams; pass chemical_id "N150" or chemical_name "dioxin" to rank them separately.';
 
 /** Grams per avoirdupois pound, exact by definition. */
 const GRAMS_PER_POUND = 453.59237;
 
 function gramsToPounds(grams: number): number {
   return roundQuantity(grams / GRAMS_PER_POUND);
+}
+
+function toPounds(amount: number, inGrams: boolean): number {
+  return inGrams ? gramsToPounds(amount) : roundQuantity(amount);
+}
+
+/**
+ * Whether `sort_by: "total_releases"` must exclude N150 so gram-reported dioxin rows cannot rank
+ * alongside pound-reported chemicals. Keeps N150 when the caller specifically asked for N150 or
+ * dioxin, and omits both filter and notice when chemical_id or chemical_name cannot match N150.
+ */
+function shouldExcludeDioxinForTotalSort(
+  chemicalId: string | undefined,
+  chemicalName: string | undefined,
+): boolean {
+  if (chemicalId) return false;
+  if (!chemicalName) return true;
+  const lower = foldDmapText(trimSlashes(chemicalName));
+  if (!DIOXIN_CHEMICAL_NAME.includes(lower)) return false;
+  return !lower.includes('dioxin');
+}
+
+/**
+ * The 16 on-site release range-code columns on tri.tri_form_r_ez. Deliberately excludes the 18
+ * waste-treatment efficiency columns (`ons_efficiency_range_code_1..9`,
+ * `ons_influent_conc_range_1..9`).
+ */
+const ON_SITE_RANGE_CODE_COLUMNS = [
+  'fugitive_release_range_code',
+  'stack_release_range_code',
+  'water_release_range_code_1',
+  'water_release_range_code_2',
+  'water_release_range_code_3',
+  'rcra_c_release_range_code',
+  'oth_landf_release_range_code',
+  'land_trea_release_range_code',
+  'surf_release_range_code',
+  'sub_surf_release_range_code',
+  'oth_surf_release_range_code',
+  'oth_disp_release_range_code',
+  'landf_8795_release_range_code',
+  'uninj_i_release_range_code',
+  'uninj_iiv_release_range_code',
+  'uninj_8795_release_range_code',
+] as const;
+
+const AIR_NA_COLUMNS = ['fugitive_release_na', 'stack_release_na'] as const;
+const WATER_NA_COLUMNS = [
+  'water_release_na_1',
+  'water_release_na_2',
+  'water_release_na_3',
+] as const;
+const LAND_NA_COLUMNS = [
+  'rcra_c_release_na',
+  'oth_landf_release_na',
+  'land_trea_release_na',
+  'surf_imp_release_na',
+  'sub_surf_imp_release_na',
+  'oth_surf_imp_release_na',
+  'oth_disp_release_na',
+  'landf_8795_release_na',
+] as const;
+const UNINJ_NA_COLUMNS = [
+  'uninj_i_release_na',
+  'uninj_iiv_release_na',
+  'uninj_8795_release_na',
+] as const;
+
+/**
+ * Whether a Form R per-medium quantity should be emitted: always when > 0, or when 0 and at least
+ * one component `*_release_na` flag is `"0"` (applicable). Preserves sparse omission when every
+ * component is N/A (`"1"` or null) and tri.tri_form_r_ez zero-fills the total column.
+ */
+function hasApplicableMedium(
+  raw: RawTriFormREz,
+  naColumns: readonly (keyof RawTriFormREz)[],
+  amount: number | undefined,
+): amount is number {
+  if (amount === undefined) return false;
+  if (amount > 0) return true;
+  return naColumns.some((col) => raw[col] === '0');
 }
 
 /**
@@ -339,85 +747,84 @@ function casNumberOf(chemicalId: string): string {
   return `${digits.slice(0, -3)}-${digits.slice(-3, -1)}-${digits.slice(-1)}`;
 }
 
-/** Normalize a raw TRI reporting form row; a gram-reported chemical's quantity becomes pounds. */
-function normalizeTriRelease(raw: RawTriReportingForm): TriRelease {
+/**
+ * Normalize a raw tri.tri_form_r_ez row into a TriRelease, picking only non-PII columns.
+ * Form A (`form_type_ind === "S"`) short-circuits with `formType: "A"` and omits all quantities
+ * (DMAP zero-fills Form A quantity columns and sets `one_time_release_qty_na: "0"`).
+ * Form R returns EPA's on-site, off-site, and combined totals by default, plus `includesRangeEstimate`
+ * when any of the 16 on-site release range-code columns is set; per-medium fields are populated from
+ * the same row when `includeBreakdown` is true. Gram-reported N150 quantities convert to pounds.
+ */
+function normalizeTriRelease(raw: RawTriFormREz, includeBreakdown: boolean): TriRelease {
   const chemicalId = raw.tri_chem_id;
   const inGrams = chemicalId === GRAM_REPORTED_CHEM_ID;
-  const result: TriRelease = {
+  const base: TriRelease = {
     facilityId: raw.tri_facility_id ?? '',
-    // tri_reporting_form uses cas_chem_name, not chemical_name_text
     chemicalName: raw.cas_chem_name ?? '',
     ...(chemicalId && { chemicalId }),
     ...(chemicalId && /^\d+$/.test(chemicalId) && { casNumber: casNumberOf(chemicalId) }),
     reportingYear: Number(raw.reporting_year ?? 0),
     ...(inGrams && { reportedUnit: 'grams' as const }),
   };
-  // one_time_release_qty is the only release qty in tri_reporting_form; the per-medium breakdown
-  // lives in tri.tri_release_qty and is merged in by the callers through fetchReleaseBreakdown
-  // (always for getTriReleases, opt-in for searchTriReleases).
-  const oneTime = parseNum(raw.one_time_release_qty);
-  if (oneTime !== undefined)
-    result.oneTimeReleaseInLbs = inGrams ? gramsToPounds(oneTime) : oneTime;
-  return result;
-}
 
-/** Per-medium on-site release sums for one TRI submission, in the unit the form was reported in. */
-type MediumBreakdown = Pick<
-  TriRelease,
-  | 'releasesToAirInLbs'
-  | 'releasesToWaterInLbs'
-  | 'releasesToLandInLbs'
-  | 'releasesToUndergroundInjectionInLbs'
->;
+  if (raw.form_type_ind === 'S') {
+    return { ...base, formType: 'A' };
+  }
 
-/**
- * Merge a submission's per-medium sums into its release, converting a gram-reported form to
- * pounds, and total the media present (Form R Sections 5.1–5.5.4). A range-coded medium is in
- * neither the fields nor the total; TRI's published on-site total counts it at its midpoint.
- */
-function withBreakdown<T extends TriRelease>(
-  release: T,
-  breakdown: MediumBreakdown | undefined,
-): T {
-  if (!breakdown) return release;
-  let pounds = breakdown;
-  if (release.reportedUnit === 'grams') {
-    pounds = {};
-    for (const [field, grams] of Object.entries(breakdown) as Array<
-      [keyof MediumBreakdown, number]
-    >) {
-      pounds[field] = gramsToPounds(grams);
+  const result: TriRelease = { ...base };
+  const totalOnSite = parseNum(raw.total_on_site_release);
+  if (totalOnSite !== undefined) result.totalOnSiteReleasesInLbs = toPounds(totalOnSite, inGrams);
+  const totalOffSite = parseNum(raw.total_off_site_release);
+  if (totalOffSite !== undefined) result.offSiteReleasesInLbs = toPounds(totalOffSite, inGrams);
+  const totalCombined = parseNum(raw.total_on_off_site_release);
+  if (totalCombined !== undefined) result.totalReleasesInLbs = toPounds(totalCombined, inGrams);
+
+  const hasRangeEstimate = ON_SITE_RANGE_CODE_COLUMNS.some((col) => {
+    const val = raw[col];
+    return typeof val === 'string' ? val.trim().length > 0 : val != null;
+  });
+  if (hasRangeEstimate) result.includesRangeEstimate = true;
+
+  if (raw.one_time_release_qty_na !== '1') {
+    const oneTime = parseNum(raw.one_time_release_qty);
+    if (oneTime !== undefined) result.oneTimeReleaseInLbs = toPounds(oneTime, inGrams);
+  }
+
+  if (includeBreakdown) {
+    const air = parseNum(raw.air_total_release);
+    if (hasApplicableMedium(raw, AIR_NA_COLUMNS, air)) {
+      result.releasesToAirInLbs = toPounds(air, inGrams);
+    }
+
+    // Use water_total_release (grams on N150), never water_release_1..3 (pounds on N150).
+    const water = parseNum(raw.water_total_release);
+    if (hasApplicableMedium(raw, WATER_NA_COLUMNS, water)) {
+      result.releasesToWaterInLbs = toPounds(water, inGrams);
+    }
+
+    // Use uninj_{i,iiv,8795}_tot_rel (grams on N150), never uninj_total_release (pounds on N150).
+    const uninjI = parseNum(raw.uninj_i_tot_rel);
+    const uninjIiv = parseNum(raw.uninj_iiv_tot_rel);
+    const uninj8795 = parseNum(raw.uninj_8795_tot_rel);
+    const hasUninj = uninjI !== undefined || uninjIiv !== undefined || uninj8795 !== undefined;
+    const uninj = hasUninj
+      ? roundQuantity((uninjI ?? 0) + (uninjIiv ?? 0) + (uninj8795 ?? 0))
+      : undefined;
+
+    // land_total_release includes underground injection; subtract uninj for non-injection land.
+    const landTotal = parseNum(raw.land_total_release);
+    const land =
+      landTotal !== undefined ? Math.max(0, roundQuantity(landTotal - (uninj ?? 0))) : undefined;
+    if (hasApplicableMedium(raw, LAND_NA_COLUMNS, land)) {
+      result.releasesToLandInLbs = toPounds(land, inGrams);
+    }
+    if (hasApplicableMedium(raw, UNINJ_NA_COLUMNS, uninj)) {
+      result.releasesToUndergroundInjectionInLbs = toPounds(uninj, inGrams);
     }
   }
-  const total = Object.values(pounds).reduce((sum, lbs) => sum + lbs, 0);
-  return { ...release, ...pounds, totalOnSiteReleasesInLbs: roundQuantity(total) };
-}
 
-/**
- * Map each tri.tri_release_qty environmental_medium code to the TriRelease field its quantity
- * rolls up into, following EPA's on-site release taxonomy: air (fugitive + stack), water, land
- * (landfills / treatment / impoundment / other disposal), and underground injection. These are
- * every code the table holds (live, 2026-11-01); an unknown code contributes nothing. Form R
- * replaced its one surface impoundment line (SURF IMP, 5.5.3) with two siblings in RY2003 —
- * SI 5.5.3A (RCRA Subtitle C) and SI 5.5.3B (other) — and no submission carries a quantity on
- * both forms of the line.
- */
-const RELEASE_FIELD_BY_MEDIUM: Record<string, keyof MediumBreakdown> = {
-  'AIR FUG': 'releasesToAirInLbs',
-  'AIR STACK': 'releasesToAirInLbs',
-  WATER: 'releasesToWaterInLbs',
-  'RCRA C': 'releasesToLandInLbs',
-  'OTH LANDF': 'releasesToLandInLbs',
-  'LAND TREA': 'releasesToLandInLbs',
-  'SURF IMP': 'releasesToLandInLbs',
-  'SI 5.5.3A': 'releasesToLandInLbs',
-  'SI 5.5.3B': 'releasesToLandInLbs',
-  'OTH DISP': 'releasesToLandInLbs',
-  LANDF8795: 'releasesToLandInLbs',
-  'UNINJ I': 'releasesToUndergroundInjectionInLbs',
-  'UNINJ IIV': 'releasesToUndergroundInjectionInLbs',
-  UNINJ8795: 'releasesToUndergroundInjectionInLbs',
-};
+  return result;
+}
 
 /**
  * PWSIDs per `pwsid in` request (a ~2,500-character URL), and per ECHO current-violation lookup
@@ -457,18 +864,28 @@ export type CurrentViolatorLookup = (
 ) => Promise<{ pwsids: ReadonlySet<string> }>;
 
 /**
- * The `county_served` filter for `county`, a bare uppercase name (bareCountyName). SDWIS stores
- * one comma-joined value per system ("Dallas,Johnson"), bare in most states and suffixed in
- * others ("Calcasieu Parish"), and DMAP's `equals` cannot carry a period ("St. Tammany"), so the
- * filter matches by `contains` (wildcarded through containsFilter) and keeps a row only when one
- * of its entries, suffix dropped, is the county itself: HARRIS keeps no Harrison row, BALTIMORE no
- * "Baltimore city" row. DMAP's `contains` is case-insensitive.
+ * The `county_served` filter for `county`, case-preserving after suffix stripping
+ * (`stripCountySuffix`). SDWIS stores one comma-joined value per system ("Dallas,Johnson"), bare
+ * in most states and suffixed in others ("Calcasieu Parish"). Extracts the place-name probe
+ * (`extractPlaceProbe`) so "St. Louis"/"Saint Louis", "Ste. Genevieve"/"Sainte Genevieve", and
+ * "DuPage"/"Du Page" all reach the stored rows, and keeps a row only when one of its comma-split
+ * entries matches as a whole entry after suffix stripping and `placeNameKey` canonicalization
+ * (so "Harris" excludes "Harrison", "Baltimore" excludes "Baltimore city", and "St. Louis"
+ * excludes "St. Louis city").
  */
 function countyServedFilter(county: string): CheckedFilter {
+  const stripped = trimSlashes(stripCountySuffix(county)).trim();
+  const { probe } = extractPlaceProbe(stripped);
+  const { pattern } = toDmapContainsPattern(probe, stripped);
+  const targetKey = placeNameKey(stripped);
   return {
-    ...containsFilter('county_served', county),
-    literal: county,
-    keep: (cell) => cell.split(',').some((entry) => bareCountyName(entry) === county),
+    column: 'county_served',
+    operator: 'contains',
+    value: pattern,
+    literal: stripped,
+    matchKind: 'whole-entry',
+    keep: (cell) =>
+      cell.split(',').some((entry) => placeNameKey(stripCountySuffix(entry)) === targetKey),
   };
 }
 
@@ -766,23 +1183,35 @@ export class DmapService {
         break;
       }
     }
+    let notice: string | undefined;
     if (!exhausted && matches.length < wanted) {
       const texts = wildcarded.map((f) => `"${f.literal}"`).join(' and ');
       const kept = `${matches.length} ${matches.length === 1 ? 'match' : 'matches'}`;
       const verb = wildcarded.length === 1 ? 'was' : 'were';
-      const kind = wildcarded.some((f) => f.keep) ? 'containing it' : 'matching the wildcard';
+      const isWholeEntry = wildcarded.some((f) => f.matchKind === 'whole-entry');
+      const isPlace = !isWholeEntry && wildcarded.some((f) => f.matchKind === 'place');
+      const kind = isWholeEntry
+        ? 'containing it'
+        : isPlace
+          ? 'matching its distinctive word'
+          : 'matching the wildcard';
       const span = scanned.toLocaleString('en-US');
       const read =
         offset === 0
           ? `the first ${span} rows ${kind}`
           : `the ${span} rows ${kind} after offset ${offset.toLocaleString('en-US')}`;
-      ctx.enrich.notice(
-        wildcarded.some((f) => f.keep)
-          ? `${texts} ${verb} matched as part of a longer value and kept only as a whole entry, and ${read} held ${kept}, so more may exist past them. Continue from nextOffset.`
-          : `${texts} ${verb} searched with a one-character wildcard in place of punctuation, and ${read} held ${kept} spelled as given, so more may exist past them. Narrow the search with other filters or more of the text.`,
-      );
+      notice = isWholeEntry
+        ? `${texts} ${verb} matched as part of a longer value and kept only as a whole entry, and ${read} held ${kept}, so more may exist past them. Continue from nextOffset.`
+        : isPlace
+          ? `${texts} ${verb} searched by a distinctive word to match spelling variants, and ${read} held ${kept}, so more may exist past them. Continue from nextOffset or narrow the search with other filters.`
+          : `${texts} ${verb} searched with a one-character wildcard in place of punctuation, and ${read} held ${kept} spelled as given, so more may exist past them. Narrow the search with other filters or more of the text.`;
     }
-    return { rows: matches, positions, ...(!exhausted && { scanEnd: offset + scanned }) };
+    return {
+      rows: matches,
+      positions,
+      ...(!exhausted && { scanEnd: offset + scanned }),
+      ...(notice && { notice }),
+    };
   }
 
   /**
@@ -791,6 +1220,7 @@ export class DmapService {
    * rows a wildcard pass dropped. A wildcard walk its page limit ends with no extra match
    * continues from where the walk stopped. A `limit` whose row range would carry the request line
    * past DMAP's limit is served at the largest one that fits (fitLimit), and `limitNotice` says so.
+   * Any `extraNotice` is composed with a wildcard-scan notice into one `ctx.enrich.notice` call.
    */
   private async fetchPage<T extends Record<string, unknown>>(
     urlForRange: (range: { first: number; last: number }) => string,
@@ -798,6 +1228,7 @@ export class DmapService {
     { offset, limit: requested }: { offset: number; limit: number },
     ctx: Context,
     budget: CallBudget,
+    extraNotice?: string,
   ): Promise<Page<T>> {
     const wildcarded = filters.some((f) => f.literal !== undefined);
     const limit = fitLimit(urlForRange, wildcarded, offset, requested);
@@ -806,7 +1237,7 @@ export class DmapService {
         limitNotice: `With these text filters, a page of more than ${limit} records would make a request longer than EPA's DMAP service accepts, so at most ${limit} records were returned. Shorten the text filters to read larger pages.`,
       });
     }
-    const { rows, positions, scanEnd } = await this.fetchMatchingRows<T>(
+    const { rows, positions, scanEnd, notice } = await this.fetchMatchingRows<T>(
       urlForRange,
       filters,
       offset,
@@ -814,6 +1245,8 @@ export class DmapService {
       ctx,
       budget,
     );
+    const composedNotice = [notice, extraNotice].filter(Boolean).join(' ');
+    if (composedNotice) ctx.enrich.notice(composedNotice);
     if (rows.length > limit) {
       return { items: rows.slice(0, limit), nextOffset: positions[limit] as number };
     }
@@ -821,9 +1254,10 @@ export class DmapService {
   }
 
   /**
-   * One page of a facility's TRI filings, newest reporting year first, then by submission number;
-   * `limit` defaults to 25 and `offset` to 0. `chemicalId` matches tri_chem_id exactly, in the form
-   * TRI records it (a CAS number zero-padded to 10 digits).
+   * One page of a facility's TRI filings from tri.tri_form_r_ez, newest reporting year first, then
+   * by submission number, in one upstream request per page; `limit` defaults to 25 and `offset` to
+   * 0. `chemicalId` matches tri_chem_id exactly, in the form TRI records it (a CAS number
+   * zero-padded to 10 digits).
    */
   async getTriReleases(
     params: {
@@ -847,141 +1281,23 @@ export class DmapService {
     );
     ctx.log.debug('DMAP TRI releases query', { facilityId: params.facilityId, year: params.year });
 
-    const page = await this.fetchPage<RawTriReportingForm>(
-      (range) =>
-        this.buildTableUrl('tri', 'tri_reporting_form', filters, range, { sort: NEWEST_FIRST }),
+    const page = await this.fetchPage<RawTriFormREz>(
+      (range) => this.buildTableUrl('tri', 'tri_form_r_ez', filters, range, { sort: NEWEST_FIRST }),
       filters,
       { offset: params.offset ?? 0, limit: params.limit ?? 25 },
       ctx,
       budget,
     );
-    const items = await this.withReleaseBreakdown(
-      page.items,
-      page.items.map(normalizeTriRelease),
-      ctx,
-      budget,
-    );
-    return { ...page, items };
+    return { ...page, items: page.items.map((row) => normalizeTriRelease(row, true)) };
   }
 
   /**
-   * Add each release's per-medium on-site breakdown (tri.tri_release_qty, joined on doc_ctrl_num).
-   * `releases[i]` is the normalized form of `rows[i]`.
-   */
-  private async withReleaseBreakdown<T extends TriRelease>(
-    rows: RawTriReportingForm[],
-    releases: T[],
-    ctx: Context,
-    budget: CallBudget,
-  ): Promise<T[]> {
-    const docCtrlNums = [
-      ...new Set(
-        rows
-          .map((r) => r.doc_ctrl_num)
-          .filter((d): d is string => typeof d === 'string' && d.length > 0),
-      ),
-    ];
-    if (docCtrlNums.length === 0) return releases;
-    const breakdownByDoc = await this.fetchReleaseBreakdown(docCtrlNums, ctx, budget);
-    return releases.map((release, i) => {
-      const doc = rows[i]?.doc_ctrl_num;
-      return withBreakdown(release, typeof doc === 'string' ? breakdownByDoc.get(doc) : undefined);
-    });
-  }
-
-  /**
-   * Fetch the per-medium on-site releases (tri.tri_release_qty) for a set of TRI submissions and
-   * roll them up into air/water/land/underground-injection sums keyed by doc_ctrl_num.
-   * getTriReleases does this on every call; searchTriReleases only when includeReleaseBreakdown
-   * is set — an uncached tri_release_qty request takes ~18 s upstream.
-   *
-   * The submissions travel as one `doc_ctrl_num in` list per request, split so each request line
-   * stays within IN_LIST_REQUEST_LINE_BUDGET (about 230 thirteen-digit numbers per request). The
-   * chunks run BREAKDOWN_CONCURRENCY at a time against the call's deadline, and their rows merge
-   * into one rollup; the lists are disjoint, so no row is counted twice.
-   *
-   * Sparsity is preserved: a row flagged release_na="1" (medium not applicable) or carrying only
-   * a release_range_code (no hard total_release) contributes nothing — a null quantity is never
-   * coerced to 0.
-   */
-  private async fetchReleaseBreakdown(
-    docCtrlNums: string[],
-    ctx: Context,
-    budget: CallBudget,
-  ): Promise<Map<string, MediumBreakdown>> {
-    const urlFor = (docs: string[]) =>
-      this.buildTableUrl(
-        'tri',
-        'tri_release_qty',
-        [{ column: 'doc_ctrl_num', operator: 'in', value: docs.join(',') }],
-        { first: 1, last: docs.length * RELEASE_QTY_ROWS_PER_SUBMISSION },
-      );
-    const urls: string[] = [];
-    let chunk: string[] = [];
-    for (const doc of docCtrlNums) {
-      if (
-        chunk.length > 0 &&
-        requestLineBytes(urlFor([...chunk, doc])) > IN_LIST_REQUEST_LINE_BUDGET
-      ) {
-        urls.push(urlFor(chunk));
-        chunk = [];
-      }
-      chunk.push(doc);
-    }
-    urls.push(urlFor(chunk));
-    ctx.log.debug('DMAP TRI release-qty breakdown query', {
-      submissions: docCtrlNums.length,
-      requests: urls.length,
-    });
-
-    const rows: RawTriReleaseQty[] = [];
-    let next = 0;
-    let failed = false;
-    const worker = async () => {
-      while (!failed && next < urls.length) {
-        const url = urls[next++] as string;
-        try {
-          rows.push(...(await this.fetchTable<RawTriReleaseQty>(url, ctx, budget)));
-        } catch (error) {
-          // The call has already failed; start no further chunks.
-          failed = true;
-          throw error;
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(BREAKDOWN_CONCURRENCY, urls.length) }, worker));
-
-    const byDoc = new Map<string, MediumBreakdown>();
-    for (const row of rows) {
-      const doc = row.doc_ctrl_num;
-      if (typeof doc !== 'string' || doc.length === 0) continue;
-      // release_na "1" means the medium doesn't apply to this submission — not a zero release.
-      if (row.release_na === '1') continue;
-      const field = RELEASE_FIELD_BY_MEDIUM[row.environmental_medium ?? ''];
-      if (!field) continue;
-      // Only hard quantities roll up. A range-coded / null total_release stays out of the
-      // sum rather than being fabricated as 0.
-      const amount = parseNum(row.total_release ?? undefined);
-      if (amount === undefined) continue;
-      const entry = byDoc.get(doc) ?? {};
-      entry[field] = roundQuantity((entry[field] ?? 0) + amount);
-      byDoc.set(doc, entry);
-    }
-    return byDoc;
-  }
-
-  /**
-   * Search TRI releases by state, optionally filtered by county, year, or chemical.
-   * tri.tri_reporting_form carries no state, so one request joins it to tri.tri_facility: the
-   * state and county filters bind to the facility table, the year and chemical filters to the
-   * forms, and the row range selects one page of joined rows. The joined rows are sorted newest
-   * reporting year first, then by submission number, so `offset` and `limit` page the most recent
-   * filings first and every page is a slice of one order. However sparse the filters, a page is
-   * one request (more only for a punctuated text filter's walk); with includeReleaseBreakdown,
-   * fetchReleaseBreakdown adds the per-medium on-site releases to every kept record (one request
-   * per 233 submissions, so at most three, one wave, at the 699-record cap). The facility's
-   * Registry ID and parent company ride in the joined rows. `limit` defaults to 25; `chemicalId`
-   * matches tri_chem_id exactly, in the form TRI records it.
+   * Search TRI releases by state from tri.tri_form_r_ez in one upstream request per page (more
+   * only for a punctuated text filter's walk), optionally filtered by county, year, or chemical.
+   * Defaults to newest reporting year first, then submission number; `sortBy: "total_releases"`
+   * ranks by EPA's combined on-site + off-site total descending (excluding gram-reported N150
+   * with a notice whenever N150 could mix with pound-reported chemicals). Form R rows always carry
+   * EPA's totals; `includeReleaseBreakdown` adds per-medium on-site fields from the same row.
    */
   async searchTriReleases(
     params: {
@@ -990,53 +1306,61 @@ export class DmapService {
       year?: number;
       chemicalId?: string;
       chemicalName?: string;
+      sortBy?: 'reporting_year' | 'total_releases';
       offset?: number;
       limit?: number;
       includeReleaseBreakdown?: boolean;
     },
     ctx: Context,
   ): Promise<Page<TriSearchRelease>> {
-    const facilityFilters: DmapFilter[] = [
+    const filters: DmapFilter[] = [
       { column: 'state_abbr', operator: 'equals', value: params.state },
     ];
     if (params.county) {
-      // DMAP matches county_name case-insensitively; `contains` catches states that store both a
-      // bare and a suffixed form of one county (CALCASIEU / CALCASIEU PARISH), at the cost of
-      // also matching a longer name that contains this one (LAKE / LAKE OF THE WOODS).
-      facilityFilters.push(containsFilter('county_name', params.county));
+      // DMAP matches county_name case-insensitively; strip county-equivalent suffixes while
+      // preserving casing for camelCase prefix detection, then match spelling/spacing variants.
+      filters.push(placeContainsFilter('county_name', stripCountySuffix(params.county)));
     }
-    const formFilters = triFormFilters(params);
+    filters.push(...triFormFilters(params));
+
+    const sortByTotal = params.sortBy === 'total_releases';
+    const excludeDioxin =
+      sortByTotal && shouldExcludeDioxinForTotalSort(params.chemicalId, params.chemicalName);
+    if (excludeDioxin) {
+      filters.push({
+        column: 'tri_chem_id',
+        operator: 'notEquals',
+        value: GRAM_REPORTED_CHEM_ID,
+      });
+    }
 
     const budget = dmapBudget(
       'TRI release search',
-      'Narrow it with year, county, or chemical_name, leave include_release_breakdown off, or call again later.',
+      'Narrow it with year, county, or chemical_name, or call again later.',
     );
-    ctx.log.debug('DMAP TRI facility-form join query', {
+    ctx.log.debug('DMAP TRI form_r_ez query', {
       state: params.state,
       county: params.county,
       year: params.year,
+      sortBy: params.sortBy ?? 'reporting_year',
     });
 
-    // Joined rows carry both tables' columns, so the exact pass reads county and chemical alike.
-    const page = await this.fetchPage<RawTriReportingForm & RawTriFacility>(
+    const page = await this.fetchPage<RawTriFormREz>(
       (range) =>
-        this.buildTableUrl('tri', 'tri_facility', facilityFilters, range, {
-          join: {
-            table: 'tri.tri_reporting_form',
-            on: { left: 'tri_facility_id', right: 'tri_facility_id' },
-            filters: formFilters,
-          },
-          sort: NEWEST_FIRST,
+        this.buildTableUrl('tri', 'tri_form_r_ez', filters, range, {
+          sort: sortByTotal ? BY_TOTAL_RELEASES : NEWEST_FIRST,
         }),
-      [...facilityFilters, ...formFilters],
+      filters,
       { offset: params.offset ?? 0, limit: params.limit ?? 25 },
       ctx,
       budget,
+      excludeDioxin ? DIOXIN_SORT_EXCLUSION_NOTICE : undefined,
     );
-    const releases = page.items.map((row): TriSearchRelease => {
+    const includeBreakdown = params.includeReleaseBreakdown ?? false;
+    const items = page.items.map((row): TriSearchRelease => {
       const parent = row.standardized_parent_company;
       return {
-        ...normalizeTriRelease(row),
+        ...normalizeTriRelease(row, includeBreakdown),
         facilityName: row.facility_name ?? '',
         ...(row.county_name && { countyName: row.county_name }),
         ...(row.epa_registry_id && { registryId: row.epa_registry_id }),
@@ -1045,9 +1369,6 @@ export class DmapService {
       };
     });
 
-    const items = params.includeReleaseBreakdown
-      ? await this.withReleaseBreakdown(page.items, releases, ctx, budget)
-      : releases;
     return { ...page, items };
   }
 
@@ -1085,7 +1406,7 @@ export class DmapService {
       filters.push({ column: 'fk_ref_state_code', operator: 'equals', value: params.state });
     }
     if (params.city) {
-      filters.push(containsFilter('city_name', params.city));
+      filters.push(placeContainsFilter('city_name', params.city));
     }
     if (params.name) {
       filters.push(containsFilter('name', params.name));
@@ -1268,7 +1589,7 @@ export class DmapService {
       );
     }
     const site = normalizeSemsSite(row);
-    const contaminants: SuperfundSiteDetail['contaminants'] = [];
+    const allRows: z.infer<typeof contaminantRowsSchema> = [];
     for (let first = 1; ; first += CONTAMINANT_PAGE_ROWS) {
       const raw = await this.fetchTable<unknown>(
         this.buildTableUrl(
@@ -1288,31 +1609,25 @@ export class DmapService {
           undefined,
           { cause: parsed.error },
         );
-      const rows = parsed.data;
-      for (const row of rows) {
-        contaminants.push({
-          ...(row.preferred_contaminant_name != null && { name: row.preferred_contaminant_name }),
-          ...(row.media_name != null && { medium: row.media_name }),
-          ...(row.operable_unit_num != null && { operableUnit: row.operable_unit_num }),
-          ...(row.action_name != null && { action: row.action_name }),
-          ...(row.type_code != null && { typeCode: row.type_code }),
-        });
-      }
-      if (rows.length < CONTAMINANT_PAGE_ROWS) break;
+      allRows.push(...parsed.data);
+      if (parsed.data.length < CONTAMINANT_PAGE_ROWS) break;
     }
-    return { site, contaminants };
+    const { contaminants, associationsTotal } = groupContaminants(allRows);
+    return { site, contaminants, associationsTotal };
   }
 
   /**
-   * One page of drinking water systems by state, ZIP, or county served, in PWSID order; `limit`
-   * defaults to 25 and `offset` to 0. `state` is the primacy agency (primacy_agency_code).
-   * `zipCode` matches the address of record by prefix, so a stored ZIP+4 matches its five-digit
-   * ZIP. `county`, a bare uppercase name (bareCountyName), joins sdwis.geographic_area and keeps
-   * the systems that serve it (countyServedFilter). `activeOnly` keeps pws_activity_code A.
+   * One page of drinking water systems by state, ZIP, county served, or system name, in PWSID
+   * order; `limit` defaults to 25 and `offset` to 0. `state` is the primacy agency
+   * (primacy_agency_code). `zipCode` matches the address of record by prefix, so a stored ZIP+4
+   * matches its five-digit ZIP. `county`, stripped of county-equivalent suffixes (stripCountySuffix), joins
+   * sdwis.geographic_area and keeps the systems that serve it (countyServedFilter). `name`
+   * matches `sdwis.water_system.pws_name` by case-insensitive `contains` (containsFilter) on the
+   * base table. `activeOnly` keeps pws_activity_code A.
    *
    * With `currentViolators`, the page holds only systems it reports with a current violation: a
-   * state search asks it for the state's violators first (pageCurrentViolatorsInState), a ZIP or
-   * county search reads its systems first and asks about them by PWSID
+   * state-only search asks it for the state's violators first (pageCurrentViolatorsInState); any
+   * ZIP, county, or name search reads its systems first and asks about them by PWSID
    * (pageCurrentViolatorsAmong). Its requests and DMAP's share one deadline. Without it, no ECHO
    * request is made.
    *
@@ -1325,6 +1640,7 @@ export class DmapService {
       state?: string;
       zipCode?: string;
       county?: string;
+      name?: string;
       pwsType?: WaterSystemType;
       activeOnly?: boolean;
       currentViolators?: CurrentViolatorLookup;
@@ -1344,6 +1660,10 @@ export class DmapService {
       // SDWIS stores ZIP+4 and nine-digit forms beside five-digit ZIPs (98104-3122, 985093400).
       filters.push({ column: 'zip_code', operator: 'beginsWith', value: params.zipCode });
     }
+    const nameFilter = params.name ? containsFilter('pws_name', params.name) : undefined;
+    if (nameFilter) {
+      filters.push(nameFilter);
+    }
     if (params.pwsType) {
       filters.push({
         column: 'pws_type_code',
@@ -1362,16 +1682,19 @@ export class DmapService {
       lookup ? 'DMAP and ECHO' : 'DMAP',
       'water system search',
       CALL_DEADLINE_MS,
-      'Narrow it with zip_code, county, pws_type, or active_only, or call again later.',
+      'Narrow it with zip_code, county, name, pws_type, or active_only, or call again later.',
     );
-    const checked = county ? [county] : [];
+    const joinFilters = county ? [county] : [];
+    const checked = [...filters, ...joinFilters].filter(
+      (f): f is CheckedFilter => f.literal !== undefined,
+    );
     const urlForRange = (range: { first: number; last: number }) =>
       this.buildTableUrl('sdwis', 'water_system', filters, range, {
         ...(county && {
           join: {
             table: 'sdwis.geographic_area',
             on: { left: 'pwsid', right: 'pwsid' },
-            filters: checked,
+            filters: joinFilters,
           },
         }),
         sort: BY_PWSID,
@@ -1380,10 +1703,11 @@ export class DmapService {
       state: params.state,
       zipCode: params.zipCode,
       county: params.county,
+      name: params.name,
       offset,
     });
 
-    if (lookup && params.state && !params.zipCode && !county) {
+    if (lookup && params.state && !params.zipCode && !county && !nameFilter) {
       return this.pageCurrentViolatorsInState(
         { state: params.state, pwsType: params.pwsType, filters, lookup },
         { offset, limit },
@@ -1463,13 +1787,13 @@ export class DmapService {
   }
 
   /**
-   * One page of a ZIP's or county's systems with a current violation. It reads
+   * One page of a ZIP, county, or name search's systems with a current violation. It reads
    * VIOLATION_CHECK_ROWS rows of the PWSID-ordered match from `offset` in one request, keeps the
-   * rows passing `checked` (the county test), and looks them up PWSID_CHUNK_SIZE at a time until
-   * `limit + 1` violators are found; `nextOffset` is the row position of the first one left over.
-   * A full read that leaves the page short has rows past it unchecked, so `nextOffset` is the
-   * next row and a notice says so. `totalCount` is exact when every row from position 0 was
-   * checked.
+   * rows passing `checked` (county and/or punctuated name checks), and looks them up
+   * PWSID_CHUNK_SIZE at a time until `limit + 1` violators are found; `nextOffset` is the row
+   * position of the first one left over. A full read that leaves the page short has rows past it
+   * unchecked, so `nextOffset` is the next row and a notice says so. `totalCount` is exact when
+   * every row from position 0 was checked.
    */
   private async pageCurrentViolatorsAmong(
     urlForRange: (range: { first: number; last: number }) => string,

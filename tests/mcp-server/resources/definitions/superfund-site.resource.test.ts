@@ -41,14 +41,23 @@ describe('superfundSiteResource', () => {
   });
 
   it('returns site when found by direct site ID query', async () => {
-    mockGetSuperfundSite.mockResolvedValue({ site: hanfordSite, contaminants: [] });
+    mockGetSuperfundSite.mockResolvedValue({
+      site: hanfordSite,
+      contaminants: [],
+      associationsTotal: 0,
+    });
     const ctx = createMockContext({
       tenantId: 'test-tenant',
       errors: superfundSiteResource.errors,
     });
     const params = superfundSiteResource.params!.parse({ site_id: 'WA1890090003' });
     const result = await superfundSiteResource.handler(params, ctx);
-    expect(result).toEqual({ ...hanfordSite, contaminants: [] });
+    expect(result).toEqual({
+      ...hanfordSite,
+      contaminants: [],
+      contaminantsTotal: 0,
+      associationsTotal: 0,
+    });
     expect(mockGetSuperfundSite).toHaveBeenCalledTimes(1);
     expect(mockGetSuperfundSite).toHaveBeenCalledWith('WA1890090003', ctx);
   });
@@ -94,10 +103,17 @@ describe('superfundSiteResource', () => {
     await expect(superfundSiteResource.handler(params, ctx)).rejects.toThrow('Service unavailable');
   });
 
-  it('retains contaminant associations beside top-level site fields', async () => {
+  it('returns all grouped contaminants unpaged beside top-level site fields with totals', async () => {
+    const grouped = Array.from({ length: 30 }, (_, i) => ({
+      name: `CHEM-${String(i).padStart(2, '0')}`,
+      associations: [
+        { medium: 'Soil', action: 'Record of Decision', typeCode: 'RO', operableUnits: ['01'] },
+      ],
+    }));
     mockGetSuperfundSite.mockResolvedValue({
       site: hanfordSite,
-      contaminants: [{ name: 'ARSENIC' }],
+      contaminants: grouped,
+      associationsTotal: 35,
     });
     const ctx = createMockContext({
       tenantId: 'test-tenant',
@@ -105,7 +121,13 @@ describe('superfundSiteResource', () => {
     });
     const params = superfundSiteResource.params!.parse({ site_id: 'WA1890090003' });
     const result = await superfundSiteResource.handler(params, ctx);
-    expect(result).toMatchObject({ siteId: 'WA1890090003', contaminants: [{ name: 'ARSENIC' }] });
+    expect(result).toEqual({
+      ...hanfordSite,
+      contaminants: grouped,
+      contaminantsTotal: 30,
+      associationsTotal: 35,
+    });
+    expect(superfundSiteResource.output!.parse(result)).toEqual(result);
   });
 });
 

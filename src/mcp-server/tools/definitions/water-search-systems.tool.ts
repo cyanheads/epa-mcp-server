@@ -1,6 +1,6 @@
 /**
- * @fileoverview Tool for searching drinking water systems (SDWIS) by state, ZIP code, or county
- * served, optionally only those ECHO reports with a current SDWA violation.
+ * @fileoverview Tool for searching drinking water systems (SDWIS) by state, ZIP code, county
+ * served, or system name, optionally only those ECHO reports with a current SDWA violation.
  * @module mcp-server/tools/definitions/water-search-systems.tool
  */
 
@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   beginsWithTerm,
+  containsTerm,
   echoQuery,
   effectiveQueryEnrichment,
   equalsTerm,
@@ -27,14 +28,15 @@ import {
 import {
   clampLimit,
   continueGuidance,
+  earlyStopEmptyMessage,
   limitSchema,
   offsetSchema,
   pagingEnrichment,
   pagingTrailer,
   pastEndSuffix,
 } from '@/mcp-server/tools/paging.js';
-import { bareCountyName } from '@/services/county-name.js';
-import { getDmapService } from '@/services/dmap/dmap-service.js';
+import { stripCountySuffix } from '@/services/county-name.js';
+import { getDmapService, placeVariantQualifier } from '@/services/dmap/dmap-service.js';
 import { getEchoService } from '@/services/echo/echo-service.js';
 
 /**
@@ -46,12 +48,12 @@ const SEARCH_CAP = 1000;
 export const waterSearchSystemsTool = tool('epa_water_search_systems', {
   title: 'Search Drinking Water Systems',
   description:
-    "Drinking water (SDWIS): Search public water systems by state, ZIP code, or county served. Returns system name, PWSID, population served, primary water source, and activity status, in PWSID order; page through a large match with offset and nextOffset. zip_code matches a system's address of record, often an owner's or operator's office far from the area it serves; county (with state) finds the systems serving an area. With has_violation, returns only systems with a current SDWA violation in EPA's ECHO, which applies EPA's Enforcement Response Policy, so it flags fewer systems than SDWIS's unresolved violation records. At least one of state or zip_code is required. Pass a returned pwsid as registry_id to epa_echo_get_facility for the system's drinking-water violations: contaminant, measured level, MCL, status, and enforcement actions.",
+    "Drinking water (SDWIS): Search public water systems by state, ZIP code, county served, or system name. Returns system name, PWSID, population served, primary water source, and activity status, in PWSID order; page through a large match with offset and nextOffset. zip_code matches a system's address of record, often an owner's or operator's office far from the area it serves; county (with state) finds the systems serving an area. With has_violation, returns only systems with a current SDWA violation in EPA's ECHO, which applies EPA's Enforcement Response Policy, so it flags fewer systems than SDWIS's unresolved violation records. At least one of state, zip_code, or name is required. Pass a returned pwsid as registry_id to epa_echo_get_facility for the system's drinking-water violations: contaminant, measured level, MCL, status, and enforcement actions.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
     state: optionalStateSchema(
-      '2-letter US state or territory code (e.g. "WA", "CA"), or an EPA region code 01–10 for tribal systems, whose primacy agency is the EPA region',
+      '2-letter US state or territory code (e.g. "WA", "CA"), or an EPA region code 01–10 or NN for tribal systems, whose primacy agency is the EPA region or Navajo Nation',
     ),
     zip_code: optionalZipSchema(
       "5-digit ZIP code of the water system's address of record — often its owner's or operator's office, which can be far from the area the system serves. Matches stored ZIP+4s within it; a ZIP+4 searches its 5-digit ZIP. Use county for the systems serving an area.",
@@ -61,13 +63,20 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
       .max(4094)
       .optional()
       .describe(
-        'County the system serves, e.g. "King"; requires state. Case-insensitive, and a trailing "County", "Parish", "Borough", "City and Borough", "Census Area", or "Municipality" is dropped, so "Anchorage" matches Anchorage Municipality. A system matches when one of the counties it serves is this county, so "Harris" does not match Harrison. Punctuation is matched as written ("St. Tammany").',
+        'County the system serves, e.g. "King"; requires state. Case-insensitive whole-entry match after dropping County/Parish/Borough/City and Borough/Census Area/Municipality ("Harris" excludes Harrison, "St. Louis" excludes St. Louis city) and folding accents, curly quotes, dashes, spacing, punctuation, and St./Saint or Ste./Sainte variants.',
+      ),
+    name: z
+      .string()
+      .max(4094)
+      .optional()
+      .describe(
+        'System name (partial match, case-insensitive), alone or with any other filter. SDWIS stores registered names (often "FLINT, CITY OF"), so one distinctive word finds more than a full name. Folds Latin accents, curly quotes, Unicode dashes, and repeated spaces.',
       ),
     has_violation: z
       .boolean()
       .optional()
       .describe(
-        "When true, return only systems with a current SDWA violation in EPA's ECHO, its compliance status for the system, which clears violations SDWIS still lists as unresolved. Works with state, zip_code, county, or a combination.",
+        "When true, return only systems with a current SDWA violation in EPA's ECHO, its compliance status for the system, which clears violations SDWIS still lists as unresolved. Works with state, zip_code, county, name, or a combination.",
       ),
     pws_type: z
       .enum(['community', 'non-transient', 'transient'])
@@ -95,7 +104,9 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
             state: z
               .string()
               .optional()
-              .describe('Primacy agency: state code, or EPA region 01–10 for a tribal system'),
+              .describe(
+                'Primacy agency: state code, or EPA region 01–10 or NN for a tribal system',
+              ),
             city: z
               .string()
               .optional()
@@ -146,7 +157,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
       .string()
       .optional()
       .describe(
-        'Present when a check stopped early (a ZIP or county has_violation check hit 1,000 systems, or the county check its read limit); nextOffset continues.',
+        'Present when a check stopped early (a ZIP, county, or name has_violation check hit 1,000 systems, or a county/name walk hit its read limit); nextOffset continues.',
       ),
   },
   enrichmentTrailer: {
@@ -160,8 +171,9 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
     {
       reason: 'no_geographic_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Neither state nor zip_code was given.',
-      recovery: 'Provide at least one of state or zip_code to search drinking water systems.',
+      when: 'None of state, zip_code, or name was given.',
+      recovery:
+        'Provide at least one of state, zip_code, or name to search drinking water systems.',
     },
     {
       reason: 'county_requires_state',
@@ -174,15 +186,16 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
     {
       reason: 'unmatchable_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'county has no letter or digit.',
-      recovery: 'Include a letter or digit in county, or search by state or zip_code alone.',
+      when: 'county or name has no letter or digit.',
+      recovery:
+        'Include a letter or digit in county or name, or search by state or zip_code alone.',
       thrownBy: 'service',
     },
     {
       reason: 'filter_too_long',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'county makes the request too long.',
-      recovery: "Shorten county to the county's name alone and retry.",
+      when: 'county or name makes the request too long.',
+      recovery: 'Shorten county or name to a distinctive part of it and retry.',
       thrownBy: 'service',
     },
   ],
@@ -190,15 +203,19 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
   async handler(input, ctx) {
     const { state, notice: stateNotice } = normalizeState(input.state);
     const zipCode = normalizeZip(input.zip_code);
-    const county = input.county?.trim() ? bareCountyName(input.county) : undefined;
+    const county = input.county?.trim() ? stripCountySuffix(input.county) : undefined;
+    const name = input.name?.trim() || undefined;
     if (county && !state) {
       throw ctx.fail(
         'county_requires_state',
         "county requires state: add state, the 2-letter code of the county's state.",
       );
     }
-    if (!state && !zipCode) {
-      throw ctx.fail('no_geographic_filter', 'At least one of state or zip_code is required.');
+    if (!state && !zipCode && !name) {
+      throw ctx.fail(
+        'no_geographic_filter',
+        'At least one of state, zip_code, or name is required.',
+      );
     }
     const { limit, notice: limitNotice } = clampLimit(input.limit, SEARCH_CAP, {
       tool: 'epa_water_search_systems',
@@ -210,6 +227,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
       state,
       zip: zipCode,
       county,
+      name,
       hasViolation: input.has_violation,
       type: input.pws_type,
       activeOnly: input.active_only,
@@ -221,6 +239,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
         ...(state && { state }),
         ...(zipCode && { zipCode }),
         ...(county && { county }),
+        ...(name && { name }),
         ...(input.pws_type && { pwsType: input.pws_type }),
         ...(input.active_only && { activeOnly: true }),
         ...(input.has_violation && {
@@ -235,10 +254,16 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
     const systems = page.items;
 
     ctx.log.info('epa_water_search_systems completed', { count: systems.length });
+    const countyQualifier = county ? placeVariantQualifier(county) : undefined;
     echoQuery(ctx, [
       state && equalsTerm('state', state),
       zipCode && beginsWithTerm('zip_code', zipCode),
-      county && equalsTerm('county', county),
+      county &&
+        equalsTerm(
+          'county',
+          countyQualifier ? `${county.toUpperCase()}, ${countyQualifier}` : county.toUpperCase(),
+        ),
+      name && containsTerm('name', name),
       input.pws_type && equalsTerm('pws_type', input.pws_type),
       input.active_only && equalsTerm('active_only', true),
       input.has_violation && equalsTerm('has_violation', 'true, current SDWA violation per ECHO'),
@@ -256,9 +281,23 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
           message: `No water systems found at offset ${input.offset}${pastEndSuffix(page.nextOffset, 'search', 'systems')}`,
         };
       }
+      if (page.nextOffset !== undefined) {
+        return {
+          systems: [],
+          ...matched,
+          message: earlyStopEmptyMessage('water systems matched', page.nextOffset, 'systems'),
+        };
+      }
       const hints: string[] = [];
       if (input.has_violation) {
         hints.push('Remove has_violation to include systems without a current violation.');
+      }
+      if (name) {
+        hints.push(
+          state || zipCode
+            ? 'Try one distinctive word from the system name, or remove name to widen the search.'
+            : 'Try one distinctive word from the system name, or search by state or zip_code.',
+        );
       }
       if (county) hints.push("Check the county's spelling, or remove county to search the state.");
       if (zipCode) {
@@ -270,7 +309,7 @@ export const waterSearchSystemsTool = tool('epa_water_search_systems', {
       if (input.pws_type) hints.push('Remove pws_type to include every system type.');
       if (state) {
         hints.push(
-          'Check the state code: tribal systems file under their EPA region code (01–10), not the state they sit in.',
+          'Check the state code: tribal systems file under their EPA region code (01–10 or NN), not the state they sit in.',
         );
       }
       return { systems: [], ...matched, message: `No water systems found. ${hints.join(' ')}` };

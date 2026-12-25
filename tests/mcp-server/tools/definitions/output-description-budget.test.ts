@@ -10,8 +10,8 @@ import { triSearchReleasesTool } from '@/mcp-server/tools/definitions/tri-search
 import { triReleaseSchema } from '@/mcp-server/tri-release-schema.js';
 import { rpcResponse, startHttpServer } from '../../../helpers.js';
 
-/** The trimmed total (25,455 B) plus about 5%. Raise it only alongside a deliberate addition. */
-const OUTPUT_DESCRIPTION_CEILING_BYTES = 26_700;
+/** The current total (27,957 B, up from 25,745 B after #93/#95/#96/#97/#98/#101) plus ~5%. */
+const OUTPUT_DESCRIPTION_CEILING_BYTES = 29_400;
 
 /** UTF-8 bytes of every `description` string in a JSON Schema. */
 function descriptionBytes(node: unknown): number {

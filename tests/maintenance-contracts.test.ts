@@ -38,7 +38,7 @@ describe('TRI successful empty-result recovery', () => {
   }
 
   for (const { tool, input } of tools) {
-    it.each([undefined, 2010, 2024, 2030, 1987])(
+    it.each([undefined, 2010, 2024, 2025, 2026, 2027, 2030, 1987])(
       `${tool.name} suggests a changed accepted call, year=%s`,
       async (year) => {
         emptyDmap();
@@ -59,8 +59,13 @@ describe('TRI successful empty-result recovery', () => {
           const structured = call.structuredContent as { releases: unknown[]; message: string };
           expect(structured.releases).toEqual([]);
           expect(structured.message).toContain('No TRI releases found');
-          const guidance = structured.message.slice(structured.message.indexOf('TRI data lags'));
-          const nextYear = year === undefined ? undefined : Math.min(year - 1, 2024);
+          const guidance = structured.message.slice(
+            structured.message.indexOf('Reports for a year are due'),
+          );
+          expect(guidance).toContain(
+            'Reports for a year are due the following July 1; omit year for the newest available.',
+          );
+          const nextYear = year === undefined ? undefined : Math.min(year - 1, 2025);
           if (nextYear !== undefined && nextYear >= 1987)
             expect(guidance).toContain(`try year ${nextYear}`);
           else expect(guidance).not.toMatch(/try year \d+/i);
@@ -80,6 +85,20 @@ describe('TRI successful empty-result recovery', () => {
         }
       },
     );
+
+    it(`${tool.name} uses UTC calendar year at the Jan 1 UTC boundary`, async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2027-01-01T00:30:00Z'));
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('[]'));
+      initDmapService({} as AppConfig, {} as StorageService);
+
+      const call = await runToolContract(tool, { ...input, year: 2027 });
+
+      expect(call.isError).toBeFalsy();
+      const structured = call.structuredContent as { message: string };
+      expect(structured.message).toContain('try year 2026');
+      expect(textOf(call.content)).toContain('try year 2026');
+    });
 
     it(`${tool.name} declares no unreachable no_releases_found reason`, () => {
       expect(tool.errors?.map((entry) => entry.reason)).not.toContain('no_releases_found');

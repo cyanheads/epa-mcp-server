@@ -3,67 +3,83 @@
  * @module services/dmap/types
  */
 
-/** Raw row from tri.tri_facility table. Coordinates encoded as DDMMSS integers. */
-export interface RawTriFacility {
-  city_name?: string;
+/**
+ * Raw row from tri.tri_form_r_ez (Envirofacts Form R / Form A easy view).
+ * Declares only the non-PII columns read by DmapService; the 12 PII/contact columns
+ * (`asgn_public_*`, `public_contact_*`, `public_phone_ext`, `certif_*`), `water_release_1..3`
+ * (stored in pounds on N150), and `uninj_total_release` (stored in pounds on N150) are excluded.
+ */
+export interface RawTriFormREz {
+  air_total_release?: string | number | null;
+  /** Chemical name — actual field name in tri.tri_form_r_ez */
+  cas_chem_name?: string;
   /** County name as the state reported it — usually bare and uppercase ("KING"), sometimes suffixed ("CALCASIEU PARISH") */
   county_name?: string;
+  /** Submission control number — deterministic tiebreak for paging */
+  doc_ctrl_num?: string;
   /** 12-digit EPA Facility Registry Service ID — the registry_id epa_echo_get_facility takes */
   epa_registry_id?: string | null;
-  fac_latitude?: string | number;
-  fac_longitude?: string | number;
   facility_name?: string;
-  /** Parent company as TRI standardizes it; "NA" when the facility reported none */
-  standardized_parent_company?: string | null;
-  state_abbr?: string;
-  street_address?: string;
-  tri_facility_id?: string;
-  zip_code?: string;
-  [key: string]: string | number | null | undefined;
-}
-
-/** Raw row from tri.tri_reporting_form table. */
-export interface RawTriReportingForm {
-  /** Chemical name — actual field name in tri.tri_reporting_form */
-  cas_chem_name?: string;
-  /** Submission control number — join key to tri.tri_release_qty for the per-medium breakdown */
-  doc_ctrl_num?: string;
+  /** "L" for Form R (long form with quantities), "S" for Form A (short certification form) */
+  form_type_ind?: string | null;
+  fugitive_release_na?: string | null;
+  fugitive_release_range_code?: string | null;
+  land_total_release?: string | number | null;
+  land_trea_release_na?: string | null;
+  land_trea_release_range_code?: string | null;
+  landf_8795_release_na?: string | null;
+  landf_8795_release_range_code?: string | null;
   /**
    * Form R Section 8.8 one-time release quantity: releases from remedial actions, catastrophic
-   * events, or one-time events not associated with production. Section 8.8 reports it separately,
-   * but it is already counted in the Section 5 per-medium releases (tri.tri_release_qty) and the
-   * off-site transfers.
+   * events, or one-time events not associated with production. Already counted in Section 5
+   * per-medium releases and off-site transfers.
    */
-  one_time_release_qty?: string | number;
+  one_time_release_qty?: string | number | null;
+  one_time_release_qty_na?: string | null;
+  oth_disp_release_na?: string | null;
+  oth_disp_release_range_code?: string | null;
+  oth_landf_release_na?: string | null;
+  oth_landf_release_range_code?: string | null;
+  oth_surf_imp_release_na?: string | null;
+  oth_surf_release_range_code?: string | null;
+  rcra_c_release_na?: string | null;
+  rcra_c_release_range_code?: string | null;
   reporting_year?: string | number;
+  stack_release_na?: string | null;
+  stack_release_range_code?: string | null;
+  /** Parent company as TRI standardizes it; "NA" or null when the facility reported none */
+  standardized_parent_company?: string | null;
+  state_abbr?: string;
+  sub_surf_imp_release_na?: string | null;
+  sub_surf_release_range_code?: string | null;
+  surf_imp_release_na?: string | null;
+  surf_release_range_code?: string | null;
+  total_off_site_release?: string | number | null;
+  total_on_off_site_release?: string | number | null;
+  total_on_site_release?: string | number | null;
   /**
    * TRI chemical or category ID: a CAS number zero-padded to 10 digits (`0000071432`), an
-   * N-prefixed category code (`N420`), or a placeholder; DMAP's `equals` matches a CAS number only
-   * in the padded form. N150 (dioxin and dioxin-like compounds) is reported in grams;
-   * every other chemical in pounds. The reporting-form and release-quantity tables carry no unit
-   * column, so this is the marker on their rows (tri.tri_chem_info.unit_of_measure records Grams
-   * for N150).
+   * N-prefixed category code (`N420`), or a placeholder. N150 (dioxin and dioxin-like compounds)
+   * is reported in grams; every other chemical in pounds.
    */
   tri_chem_id?: string;
   tri_facility_id?: string;
-  [key: string]: string | number | undefined;
-}
-
-/**
- * Raw row from tri.tri_release_qty table — one row per (doc_ctrl_num, environmental_medium).
- * Carries the per-medium on-site release quantities that tri_reporting_form lacks.
- */
-export interface RawTriReleaseQty {
-  /** Join key back to tri_reporting_form.doc_ctrl_num */
-  doc_ctrl_num?: string;
-  /** Release-type code (e.g. "AIR FUG", "AIR STACK", "WATER", "RCRA C", "UNINJ I") */
-  environmental_medium?: string;
-  /** "1" means this medium does not apply to the submission (total_release legitimately absent) */
-  release_na?: string;
-  /** Coarse range band reported instead of total_release for small releases; null otherwise */
-  release_range_code?: string | null;
-  /** Exact release quantity in lbs when reported as a hard number; null when range-coded or N/A */
-  total_release?: string | number | null;
+  uninj_8795_release_na?: string | null;
+  uninj_8795_release_range_code?: string | null;
+  uninj_8795_tot_rel?: string | number | null;
+  uninj_i_release_na?: string | null;
+  uninj_i_release_range_code?: string | null;
+  uninj_i_tot_rel?: string | number | null;
+  uninj_iiv_release_na?: string | null;
+  uninj_iiv_release_range_code?: string | null;
+  uninj_iiv_tot_rel?: string | number | null;
+  water_release_na_1?: string | null;
+  water_release_na_2?: string | null;
+  water_release_na_3?: string | null;
+  water_release_range_code_1?: string | null;
+  water_release_range_code_2?: string | null;
+  water_release_range_code_3?: string | null;
+  water_total_release?: string | number | null;
   [key: string]: string | number | null | undefined;
 }
 
@@ -114,14 +130,13 @@ export interface RawSdwisWaterSystem {
 }
 
 /**
- * Normalized TRI chemical release record.
- * `oneTimeReleaseInLbs` is the Form R Section 8.8 one-time quantity
- * (tri_reporting_form.one_time_release_qty), already counted in the per-medium releases and the
- * off-site transfers. The `releasesTo*InLbs` fields are the on-site releases rolled up from
- * tri.tri_release_qty by doc_ctrl_num, each omitted when the submission reported no hard quantity
- * for that medium, and `totalOnSiteReleasesInLbs` sums the ones present; searchTriReleases fills
- * them only when its caller opts into the breakdown. Every quantity is in pounds: a chemical TRI
- * has facilities report in grams is converted, and `reportedUnit` says so.
+ * Normalized TRI chemical release record from tri.tri_form_r_ez.
+ * Form R rows carry EPA's published totals (`totalOnSiteReleasesInLbs`, `offSiteReleasesInLbs`,
+ * `totalReleasesInLbs`), `includesRangeEstimate` when any on-site release range-code column is
+ * set, and `oneTimeReleaseInLbs` when reported; per-medium `releasesTo*InLbs` fields are included
+ * on `getTriReleases` and opt-in on `searchTriReleases`. Form A certifications (`formType: 'A'`)
+ * omit all quantity fields and `includesRangeEstimate`. Every quantity is in pounds: dioxin
+ * (`N150`) is converted from grams and marked with `reportedUnit: 'grams'`.
  */
 export interface TriRelease {
   /** CAS Registry Number, hyphenated, derived from a numeric `chemicalId`; absent otherwise */
@@ -130,24 +145,32 @@ export interface TriRelease {
   chemicalId?: string;
   chemicalName: string;
   facilityId: string;
+  /** 'A' for a Form A certification (quantities not reported); absent for Form R */
+  formType?: 'A';
+  /** True when at least one of the 16 on-site release range-code columns is set (totals use EPA midpoint) */
+  includesRangeEstimate?: boolean;
+  /** EPA's published off-site release total (total_off_site_release) in lbs */
+  offSiteReleasesInLbs?: number;
   /** Form R Section 8.8 one-time release quantity (one_time_release_qty) in lbs */
   oneTimeReleaseInLbs?: number;
-  /** On-site air releases (AIR FUG + AIR STACK) in lbs, summed per submission */
+  /** On-site air releases (air_total_release) in lbs */
   releasesToAirInLbs?: number;
-  /** On-site land releases (landfills, land treatment, surface impoundment, other disposal) in lbs */
+  /** On-site land releases excluding underground injection (`land_total_release - uninj`) in lbs */
   releasesToLandInLbs?: number;
-  /** On-site releases via underground injection wells in lbs, summed per submission */
+  /** On-site releases via underground injection wells (`uninj_{i,iiv,8795}_tot_rel`) in lbs */
   releasesToUndergroundInjectionInLbs?: number;
-  /** On-site releases to surface water in lbs, summed across outfalls per submission */
+  /** On-site releases to surface water (`water_total_release`) in lbs */
   releasesToWaterInLbs?: number;
   /** 'grams' when TRI had the facility report this chemical in grams (dioxin and dioxin-like compounds); the *InLbs quantities are converted. Absent for pound-reported chemicals. */
   reportedUnit?: 'grams';
   reportingYear: number;
-  /** Sum of the per-medium fields present, in lbs; absent when none is */
+  /** EPA's published on-site release total (total_on_site_release) in lbs */
   totalOnSiteReleasesInLbs?: number;
+  /** EPA's published combined on-site + off-site release total (total_on_off_site_release) in lbs */
+  totalReleasesInLbs?: number;
 }
 
-/** A TRI release from a regional search, with the facility columns its tri.tri_facility join carries. */
+/** A TRI release from a regional search, carrying the facility columns from tri.tri_form_r_ez. */
 export interface TriSearchRelease extends TriRelease {
   countyName?: string;
   facilityName: string;
@@ -183,17 +206,23 @@ export interface SuperfundSearchSite extends SuperfundSite {
   distanceMiles?: number;
 }
 
-/** One SEMS contaminant association; repeated chemicals retain their action/media context. */
-export interface SuperfundContaminant {
+/** One deduplicated (medium, action, typeCode) context for a Superfund contaminant. */
+export interface SuperfundContaminantAssociation {
   action?: string;
   medium?: string;
-  name?: string;
-  operableUnit?: string;
+  operableUnits?: string[];
   typeCode?: string;
 }
 
-/** Exact site lookup and every associated contaminant row. */
+/** One SEMS contaminant chemical and its deduplicated media/action/OU associations. */
+export interface SuperfundContaminant {
+  associations: SuperfundContaminantAssociation[];
+  name?: string;
+}
+
+/** Exact site lookup, grouped contaminants, and distinct 5-tuple association count. */
 export interface SuperfundSiteDetail {
+  associationsTotal: number;
   contaminants: SuperfundContaminant[];
   site: SuperfundSite;
 }

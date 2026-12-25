@@ -22,8 +22,8 @@ import {
 import { formatNotice } from '@/mcp-server/tools/format-notice.js';
 import { formatSuperfundSite } from '@/mcp-server/tools/format-superfund-site.js';
 import {
-  invalidStateError,
-  normalizeState,
+  invalidPostalStateError,
+  normalizePostalState,
   normalizeZip,
   optionalStateSchema,
   optionalZipSchema,
@@ -33,13 +33,18 @@ import {
 import {
   clampLimit,
   continueGuidance,
+  earlyStopEmptyMessage,
   limitSchema,
   offsetSchema,
   pagingEnrichment,
   pagingTrailer,
   pastEndSuffix,
 } from '@/mcp-server/tools/paging.js';
-import { getDmapService, NPL_STATUS_CODES } from '@/services/dmap/dmap-service.js';
+import {
+  getDmapService,
+  NPL_STATUS_CODES,
+  placeVariantQualifier,
+} from '@/services/dmap/dmap-service.js';
 
 /** Most sites one call returns: a full CA page of 2,500 is about 0.9 MB on either surface. */
 const SEARCH_CAP = 2500;
@@ -57,14 +62,14 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
       .max(4094)
       .optional()
       .describe(
-        'City name (partial match within state, case-insensitive). Punctuation is matched as written ("St. Louis", "Coeur d\'Alene").',
+        'City name (partial match within state, case-insensitive). Folds accents, curly quotes, Unicode dashes, spacing, punctuation, and St./Saint or Ste./Sainte variants ("St. Louis", "Cañon City", "Coeur d\'Alene").',
       ),
     name: z
       .string()
       .max(4094)
       .optional()
       .describe(
-        'Site name (partial match, case-insensitive), alone or with any other filter. Punctuation is matched as written.',
+        'Site name (partial match, case-insensitive), alone or with any other filter. Folds Latin accents, curly quotes, Unicode dashes, and repeated spaces.',
       ),
     zip_code: optionalZipSchema(
       '5-digit ZIP code to filter sites; a ZIP+4 searches its 5-digit ZIP. Matches sites recorded under the ZIP or any ZIP+4 within it.',
@@ -130,7 +135,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
       .string()
       .optional()
       .describe(
-        "Proximity coordinate-coverage caveat with the page's place in the nearest-first match; also present when a punctuated city or name filter hits its page limit.",
+        "Proximity coordinate-coverage caveat with the page's place in the nearest-first match; also present when a city or name scan hits its page limit.",
       ),
   },
   enrichmentTrailer: {
@@ -161,7 +166,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
       when: 'latitude and longitude without radius_miles.',
       recovery: 'Provide radius_miles together with latitude and longitude for a proximity search.',
     },
-    invalidStateError,
+    invalidPostalStateError,
     {
       reason: 'unmatchable_filter',
       code: JsonRpcErrorCode.ValidationError,
@@ -180,7 +185,7 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
   ],
 
   async handler(input, ctx) {
-    const { state, notice: stateNotice } = normalizeState(input.state);
+    const { state, notice: stateNotice } = normalizePostalState(input.state);
     const city = input.city?.trim();
     const name = input.name?.trim();
     const zipCode = normalizeZip(input.zip_code);
@@ -248,9 +253,10 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
 
     ctx.log.info('epa_superfund_search_sites completed', { count: sites.length });
     const nplCodes = NPL_STATUS_CODES.get(input.npl_status);
+    const cityQualifier = city ? placeVariantQualifier(city) : undefined;
     echoQuery(ctx, [
       state && equalsTerm('state', state),
-      city && containsTerm('city', city),
+      city && containsTerm('city', cityQualifier ? `${city}, ${cityQualifier}` : city),
       name && containsTerm('name', name),
       zipCode && beginsWithTerm('zip_code', zipCode),
       ...(input.latitude !== undefined && input.longitude !== undefined
@@ -274,6 +280,13 @@ export const superfundSearchSitesTool = tool('epa_superfund_search_sites', {
           sites: [],
           ...matched,
           message: `No Superfund sites found at offset ${input.offset}${pastEndSuffix(page.nextOffset, 'search', 'sites')}`,
+        };
+      }
+      if (page.nextOffset !== undefined) {
+        return {
+          sites: [],
+          ...matched,
+          message: earlyStopEmptyMessage('Superfund sites matched', page.nextOffset),
         };
       }
       return {

@@ -9,6 +9,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { triSearchReleasesTool } from '@/mcp-server/tools/definitions/tri-search-releases.tool.js';
+import { invalidPostalStateError } from '@/mcp-server/tools/input-formats.js';
 import { DmapService } from '@/services/dmap/dmap-service.js';
 import { expectInvalidState, expectValidationRejection, textOf } from '../../../helpers.js';
 
@@ -130,9 +131,35 @@ describe('triSearchReleasesTool', () => {
   });
 
   it('rejects an unknown state code as invalid_state with its recovery, before any request', async () => {
-    expectInvalidState(await runToolContract(triSearchReleasesTool, { state: 'zz' }));
+    expectInvalidState(
+      await runToolContract(triSearchReleasesTool, { state: 'zz' }),
+      invalidPostalStateError.recovery,
+    );
     expect(mockSearchTriReleases).not.toHaveBeenCalled();
   });
+
+  it.each(['01', '06', '10', 'NN', 'nn', 'Navajo Nation'])(
+    'regression #91: rejects tribal/region state %s as invalid_state before any request and without stateNotice',
+    async (state) => {
+      const call = await runToolContract(triSearchReleasesTool, { state });
+      expect(call.isError).toBe(true);
+      const structured = call.structuredContent as {
+        stateNotice?: string;
+        error?: { code?: number; data?: { reason?: string; recovery?: { hint?: string } } };
+      };
+      expect(structured.stateNotice).toBeUndefined();
+      expect(structured.error?.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(structured.error?.data?.reason).toBe('invalid_state');
+      const hint = structured.error?.data?.recovery?.hint ?? '';
+      if (state.toLowerCase() === 'nn' || state.toLowerCase() === 'navajo nation') {
+        expect(hint).toContain('AZ, NM, or UT');
+      } else {
+        expect(hint).toContain('2-letter USPS');
+      }
+      expect(textOf(call.content)).toContain(hint);
+      expect(mockSearchTriReleases).not.toHaveBeenCalled();
+    },
+  );
 
   it('passes county and year filters to service', async () => {
     mockSearchTriReleases.mockResolvedValue({ items: [waRelease] });
@@ -158,13 +185,14 @@ describe('triSearchReleasesTool', () => {
 
   it.each([
     ['KING', 'KING'],
-    ['king', 'KING'],
-    ['King County', 'KING'],
-    ['  king county  ', 'KING'],
-    ['Calcasieu Parish', 'CALCASIEU'],
-    ['Fairbanks North Star Borough', 'FAIRBANKS NORTH STAR'],
-    ['Grays Harbor', 'GRAYS HARBOR'],
-  ])('normalizes county %j to the bare uppercase name %j', async (county, expected) => {
+    ['king', 'king'],
+    ['King County', 'King'],
+    ['  king county  ', 'king'],
+    ['DuPage County', 'DuPage'],
+    ['Calcasieu Parish', 'Calcasieu'],
+    ['Fairbanks North Star Borough', 'Fairbanks North Star'],
+    ['Grays Harbor', 'Grays Harbor'],
+  ])('strips county suffix %j preserving casing as %j', async (county, expected) => {
     mockSearchTriReleases.mockResolvedValue({ items: [waRelease] });
     const ctx = createMockContext({ errors: triSearchReleasesTool.errors });
     const input = triSearchReleasesTool.input.parse({ state: 'WA', county });
@@ -215,7 +243,9 @@ describe('triSearchReleasesTool', () => {
     const input = triSearchReleasesTool.input.parse({ state: 'WY', year: 2010 });
     const result = await triSearchReleasesTool.handler(input, ctx);
     expect(result.releases).toEqual([]);
-    expect(result.message).toMatch(/^No TRI releases found\. TRI data lags/);
+    expect(result.message).toMatch(
+      /^No TRI releases found\. Reports for a year are due the following July 1; omit year for the newest available\./,
+    );
     expect(result.message).toContain('try year 2009');
   });
 
@@ -299,13 +329,12 @@ describe('triSearchReleasesTool', () => {
       expect(triSearchReleasesTool.description).not.toContain('for a given reporting year');
     });
 
-    it('makes the breakdown opt-in and states its cost', () => {
+    it('makes the breakdown opt-in from the same upstream row', () => {
       const flag = triSearchReleasesTool.input.shape.include_release_breakdown;
       expect(flag.parse(undefined)).toBe(false);
-      expect(flag.description).toContain('20 seconds');
-      expect(flag.description).toContain('up to three extra upstream requests, made side by side');
+      expect(flag.description).toContain('same upstream row');
+      expect(flag.description).not.toContain('20 seconds');
       expect(triSearchReleasesTool.description).toContain('include_release_breakdown');
-      // Stated once on the record, since the per-medium fields are shared with the facility tool.
       const record = triSearchReleasesTool.output.shape.releases.element;
       expect(record.description).toContain('include_release_breakdown');
     });
@@ -500,11 +529,11 @@ describe('triSearchReleasesTool', () => {
       expect(parse({ county: 'x'.repeat(4095) })).toBe(false);
     });
 
-    it('says punctuation in the text filters is matched as written', () => {
+    it('documents accent/quote/dash folding on chemical_name and place-variant folding on county', () => {
       expect(triSearchReleasesTool.input.shape.chemical_name.description).toContain(
-        'matched as written',
+        'Latin accents, curly quotes, Unicode dashes, and repeated spaces are folded',
       );
-      expect(triSearchReleasesTool.input.shape.county.description).toContain('matched as written');
+      expect(triSearchReleasesTool.input.shape.county.description).toContain('St./Saint');
     });
   });
 
@@ -586,6 +615,26 @@ describe('triSearchReleasesTool', () => {
       expect(structured).not.toHaveProperty('nextOffset');
       expect(textOf(call.content)).toContain(structured.message);
     });
+
+    it('returns an early-stop continuation message instead of No TRI releases found when offset=0 stops with nextOffset', async () => {
+      mockSearchTriReleases.mockResolvedValue({ items: [], nextOffset: 300 });
+
+      const call = await runToolContract(triSearchReleasesTool, {
+        state: 'PR',
+        county: 'Bayamón',
+      });
+
+      const structured = call.structuredContent as {
+        releases: unknown[];
+        message: string;
+        nextOffset: number;
+      };
+      expect(structured.releases).toEqual([]);
+      expect(structured.nextOffset).toBe(300);
+      expect(structured.message).not.toContain('No TRI releases found.');
+      expect(structured.message).toContain('offset 300');
+      expect(textOf(call.content)).toContain(structured.message);
+    });
   });
 
   describe('effective query', () => {
@@ -641,7 +690,9 @@ describe('triSearchReleasesTool', () => {
       expect(getEnrichment(ctx).effectiveQuery).toBe(
         'state=WA; county contains NOWHERE; year=2023; chemical_name contains BENZENE',
       );
-      expect(result.message).toMatch(/^No TRI releases found\. TRI data lags ~18 months\. /);
+      expect(result.message).toMatch(
+        /^No TRI releases found\. Reports for a year are due the following July 1; omit year for the newest available\. /,
+      );
       expect(result.message).toContain('Remove county to search the whole state.');
       expect(result.message).not.toMatch(/NOWHERE|2023|BENZENE/);
     });
@@ -674,7 +725,7 @@ describe('triSearchReleasesTool', () => {
         expect(call.isError).toBeFalsy();
         expect(mockSearchTriReleases.mock.calls[0]![0]).toEqual({
           state: 'TX',
-          county: 'HARRIS',
+          county: 'Harris',
           year: 2023,
           chemicalId: '0000071432',
           chemicalName: 'benzene',
@@ -771,6 +822,62 @@ describe('triSearchReleasesTool', () => {
     });
   });
 
+  describe('sort_by', () => {
+    it('defaults to reporting_year without echoing sort_by', async () => {
+      mockSearchTriReleases.mockResolvedValue({ items: [waRelease] });
+      const call = await runToolContract(triSearchReleasesTool, { state: 'WA', year: 2023 });
+      expect(call.isError).toBeFalsy();
+      expect(mockSearchTriReleases.mock.calls[0]![0]).not.toHaveProperty('sortBy');
+      expect(call.structuredContent).toMatchObject({ effectiveQuery: 'state=WA; year=2023' });
+    });
+
+    it('passes sortBy total_releases and echoes sort_by in effectiveQuery (with and without year)', async () => {
+      mockSearchTriReleases.mockResolvedValue({ items: [waRelease] });
+
+      const withYear = await runToolContract(triSearchReleasesTool, {
+        state: 'TX',
+        county: 'Harris',
+        year: 2023,
+        chemical_name: 'Ethylene oxide',
+        sort_by: 'total_releases',
+      });
+      expect(withYear.isError).toBeFalsy();
+      expect(mockSearchTriReleases.mock.calls[0]![0]).toMatchObject({
+        state: 'TX',
+        county: 'Harris',
+        year: 2023,
+        chemicalName: 'Ethylene oxide',
+        sortBy: 'total_releases',
+      });
+      expect(withYear.structuredContent).toMatchObject({
+        effectiveQuery:
+          'state=TX; county contains HARRIS; year=2023; chemical_name contains Ethylene oxide; sort_by=total_releases',
+      });
+      expect(textOf(withYear.content)).toContain('sort_by=total_releases');
+
+      const allYears = await runToolContract(triSearchReleasesTool, {
+        state: 'WA',
+        sort_by: 'total_releases',
+      });
+      expect(allYears.isError).toBeFalsy();
+      expect(allYears.structuredContent).toMatchObject({
+        effectiveQuery: 'state=WA; year=all; sort_by=total_releases',
+      });
+    });
+
+    it('rejects an invalid sort_by value before any request', async () => {
+      const call = await runToolContract(triSearchReleasesTool, {
+        state: 'WA',
+        sort_by: 'air_releases',
+      } as never);
+      expect(call.isError).toBe(true);
+      expect(call.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(mockSearchTriReleases).not.toHaveBeenCalled();
+    });
+  });
+
   describe('facility identifiers and release totals', () => {
     const identified = {
       facilityId: '9867WSNRWD1981S',
@@ -784,9 +891,12 @@ describe('triSearchReleasesTool', () => {
       releasesToAirInLbs: 4,
       releasesToLandInLbs: 10,
       totalOnSiteReleasesInLbs: 14,
+      offSiteReleasesInLbs: 6,
+      totalReleasesInLbs: 20,
+      includesRangeEstimate: true,
     };
 
-    it('carries the Registry ID, parent company, and both totals on both surfaces', async () => {
+    it('carries the Registry ID, parent company, all totals, and range flag on both surfaces', async () => {
       mockSearchTriReleases.mockResolvedValue({ items: [identified] });
 
       const call = await runToolContract(triSearchReleasesTool, {
@@ -801,48 +911,66 @@ describe('triSearchReleasesTool', () => {
         '**Parent Company:** WOOD \\*TECHNOLOGIES\\* \\[INTL\\](https://example.com)',
       );
       expect(text).toContain('**Total On-Site Releases:** 14 lbs');
+      expect(text).toContain('**Off-Site Releases:** 6 lbs');
+      expect(text).toContain('**Total Releases:** 20 lbs');
+      expect(text).toContain(
+        '**Includes Range Estimate:** Yes (at least one on-site medium reported as a range code; totals use EPA midpoint)',
+      );
       expect(text).toContain('**One-Time Release:** 3 lbs');
       expect(text).not.toMatch(/routine/i);
     });
 
-    it('describes the renamed one-time quantity, the on-site total, and no ranking', () => {
+    it('describes totals, range estimates, Form A, sort_by, and the July 1 schedule', () => {
       const item = triSearchReleasesTool.output.shape.releases.element.shape;
-      expect(item).not.toHaveProperty('totalReleasesInLbs');
       expect(item.oneTimeReleaseInLbs.description).toContain('8.8');
       expect(item.oneTimeReleaseInLbs.description).toContain('already counted');
       expect(item.totalOnSiteReleasesInLbs.description).toContain('midpoint');
+      expect(item.offSiteReleasesInLbs.description).toContain('off-site');
+      expect(item.totalReleasesInLbs.description).toContain('on-site + off-site');
+      expect(item.includesRangeEstimate.description).toContain('range code');
+      expect(item.formType.description).toContain('Form A');
       expect(item.registryId.description).toContain('epa_echo_get_facility');
       expect(item.parentCompany.description).toContain('NA');
+      expect(triSearchReleasesTool.description).toContain(
+        'Reports for a year are due the following July 1; omit year for the newest available.',
+      );
+      expect(triSearchReleasesTool.input.shape.year.description).toContain(
+        'Reports for a year are due the following July 1; omit year for the newest available.',
+      );
       const texts = [
         triSearchReleasesTool.description,
+        triSearchReleasesTool.input.shape.year.description ?? '',
         triSearchReleasesTool.input.shape.include_release_breakdown.description ?? '',
+        triSearchReleasesTool.input.shape.sort_by.description ?? '',
         ...Object.values(item).map((field) => field.description ?? ''),
       ];
       for (const text of texts) {
         expect(text).not.toMatch(/routine/i);
         expect(text).not.toMatch(/top (polluters|emitters)/i);
         expect(text).not.toContain('NOT the sum');
+        expect(text).not.toMatch(/lags\s+~?18|2\s+years\s+prior|two\s+years\s+behind/i);
       }
     });
   });
 
   describe('through the real DMAP service', () => {
-    /** Facility-joined reporting-form rows as DMAP returns them for TX, year 2022. */
-    const joinedRows = Array.from({ length: 3 }, (_, n) => ({
+    /** tri.tri_form_r_ez rows as DMAP returns them for TX, year 2022. */
+    const formREzRows = Array.from({ length: 3 }, (_, n) => ({
       tri_facility_id: `7700${n}PLANT`,
       facility_name: `HOUSTON PLANT ${n}`,
       state_abbr: 'TX',
       doc_ctrl_num: `DOC${n}`,
       cas_chem_name: 'Benzene',
       reporting_year: '2022',
+      form_type_ind: 'L',
       one_time_release_qty: n,
+      one_time_release_qty_na: '0',
     }));
 
     /**
-     * Serve the facility→reporting-form join one page at a time; any other request rejects, so a
-     * per-batch facility walk fails here instead of reading as an empty state.
+     * Serve tri.tri_form_r_ez one page at a time; any other request rejects.
      */
-    function stubJoin(
+    function stubFormREz(
       rows: unknown[],
       beforeResponse?: (signal: AbortSignal | undefined) => Promise<void>,
     ): string[] {
@@ -852,7 +980,7 @@ describe('triSearchReleasesTool', () => {
         urls.push(url);
         await beforeResponse?.(init?.signal ?? undefined);
         const range = /\/(\d+):(\d+)\/json$/.exec(url);
-        if (!url.includes('/tri.tri_facility/state_abbr/equals/TX/join/tri.tri_reporting_form/')) {
+        if (!url.includes('/tri.tri_form_r_ez/state_abbr/equals/TX/')) {
           throw validationError(`Unmocked DMAP fetch: ${url}`, { retryable: false });
         }
         const page = rows.slice(Number(range![1]) - 1, Number(range![2]));
@@ -871,7 +999,7 @@ describe('triSearchReleasesTool', () => {
     });
 
     it('answers a state search with one request and carries the cap on both surfaces', async () => {
-      const urls = stubJoin(joinedRows);
+      const urls = stubFormREz(formREzRows);
 
       const call = await runToolContract(triSearchReleasesTool, {
         state: 'tx',
@@ -883,7 +1011,7 @@ describe('triSearchReleasesTool', () => {
       expect(urls).toHaveLength(1);
       // One row past the limit proves more follow; the sort ends on the unique submission number.
       expect(urls[0]).toContain(
-        '/and/reporting_year/equals/2022/sort/tri.tri_reporting_form.reporting_year:desc,tri.tri_reporting_form.doc_ctrl_num:asc/1:3/json',
+        '/and/reporting_year/equals/2022/sort/tri.tri_form_r_ez.reporting_year:desc,tri.tri_form_r_ez.doc_ctrl_num:asc/1:3/json',
       );
       const structured = call.structuredContent as {
         releases: Array<Record<string, unknown>>;
@@ -925,7 +1053,7 @@ describe('triSearchReleasesTool', () => {
     });
 
     it('returns every record below the limit without truncation fields', async () => {
-      stubJoin(joinedRows);
+      stubFormREz(formREzRows);
 
       const call = await runToolContract(triSearchReleasesTool, { state: 'TX', year: 2022 });
 
@@ -937,8 +1065,8 @@ describe('triSearchReleasesTool', () => {
       expect(text).toContain('**Records:** 3');
     });
 
-    it('returns the no-results message on both surfaces when the join matches nothing', async () => {
-      const urls = stubJoin([]);
+    it('returns the no-results message on both surfaces when the search matches nothing', async () => {
+      const urls = stubFormREz([]);
 
       const call = await runToolContract(triSearchReleasesTool, {
         state: 'TX',
@@ -954,11 +1082,15 @@ describe('triSearchReleasesTool', () => {
         effectiveQuery?: string;
       };
       expect(structured.releases).toEqual([]);
-      expect(structured.message).toContain('No TRI releases found. TRI data lags');
+      expect(structured.message).toContain(
+        'No TRI releases found. Reports for a year are due the following July 1; omit year for the newest available.',
+      );
       expect(structured.message).toContain('try year 1989');
       expect(structured.effectiveQuery).toBe('state=TX; year=1990; chemical_name contains Benzene');
       const text = textOf(call.content);
-      expect(text).toContain('No TRI releases found. TRI data lags');
+      expect(text).toContain(
+        'No TRI releases found. Reports for a year are due the following July 1; omit year for the newest available.',
+      );
       expect(text).toContain('Query: `state=TX; year=1990; chemical_name contains Benzene`');
     });
 
@@ -1010,8 +1142,8 @@ describe('triSearchReleasesTool', () => {
 
     it('surfaces a caller abort mid-request as cancellation, never as an empty result', async () => {
       const controller = new AbortController();
-      stubJoin(
-        joinedRows,
+      stubFormREz(
+        formREzRows,
         (signal) =>
           new Promise((_, reject) => {
             if (!signal) throw new Error('Request carried no abort signal');

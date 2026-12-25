@@ -42,6 +42,33 @@ const cases: Record<string, unknown> = {
     rcraViolationsTotal: 1,
     highPriorityViolations: [{ pollutants: value }],
     programIds: [{ system: value, id: value, universe: value }],
+    leadAndCopper: {
+      leadActionLevel: value,
+      copperActionLevel: value,
+      leadSamples: [{ sourceId: value, value: 0.005, units: value, period: value }],
+      copperSamples: [{ sourceId: value, value: 0.5, units: value, period: value }],
+    },
+    sanitarySurveys: [
+      {
+        sourceId: value,
+        visitDate: '01/21/2026',
+        visitType: value,
+        agency: value,
+        findings: [{ category: 'Distribution', code: value, description: value }],
+      },
+    ],
+    informalActions: [
+      {
+        noticeDate: '01/21/2026',
+        statute: value,
+        sourceId: value,
+        actionType: value,
+        leadAgency: value,
+        enforcementId: value,
+        official: true,
+      },
+    ],
+    informalActionsTotal: 1,
   },
   epa_echo_search_violations: { cases: [{ caseName: value }], totalCount: 1, ...message },
   epa_echo_get_case: {
@@ -85,8 +112,13 @@ const cases: Record<string, unknown> = {
   epa_superfund_get_site: {
     site: { siteId: '1', name: value },
     contaminants: [
-      { name: value, medium: value, operableUnit: value, action: value, typeCode: value },
+      {
+        name: value,
+        associations: [{ medium: value, action: value, typeCode: value, operableUnits: [value] }],
+      },
     ],
+    contaminantsTotal: 1,
+    associationsTotal: 1,
   },
   epa_water_search_systems: { systems: [{ pwsid: '1', name: value }], totalCount: 1, ...message },
   epa_ejscreen_get_scores: {
