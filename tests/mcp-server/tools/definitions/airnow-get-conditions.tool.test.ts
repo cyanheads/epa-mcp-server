@@ -77,7 +77,7 @@ const ctx = () =>
   createMockContext({ errors: airnowGetConditionsTool.errors, tenantId: 'test-tenant' });
 
 describe('airnowGetConditionsTool', () => {
-  it('preserves valid ZIP precedence over valid coordinates on both surfaces', async () => {
+  it('preserves valid ZIP precedence over valid coordinates and discloses ignored coordinates on both surfaces', async () => {
     mockGetCurrent.mockResolvedValue({ areas: [seattleObservation] });
     const result = await runToolContract(airnowGetConditionsTool, {
       zip_code: '98101',
@@ -88,8 +88,49 @@ describe('airnowGetConditionsTool', () => {
       { kind: 'zip', zipCode: '98101' },
       expect.anything(),
     );
-    expect(result.structuredContent).toMatchObject({ observations: [seattleObservation] });
+    const expectedNotice = 'zip_code was used; latitude and longitude were ignored.';
+    expect(result.structuredContent).toMatchObject({
+      observations: [seattleObservation],
+      notice: expectedNotice,
+    });
     expect(textOf(result.content)).toContain('Seattle-Bellevue-Kent Valley');
+    expect(textOf(result.content)).toContain(`> ${expectedNotice}`);
+  });
+  it.each([
+    ['latitude only', { latitude: 34.05 }, 'zip_code was used; latitude was ignored.'],
+    ['longitude only', { longitude: -118.24 }, 'zip_code was used; longitude was ignored.'],
+  ])(
+    'discloses when %s is ignored beside zip_code across current and empty forecast results',
+    async (_label, coords, expectedNotice) => {
+      mockGetForecast.mockResolvedValue({ areas: [] });
+      const result = await runToolContract(airnowGetConditionsTool, {
+        zip_code: '98108',
+        mode: 'forecast',
+        ...coords,
+      });
+      expect(result.structuredContent).toMatchObject({
+        observations: [],
+        notice: expectedNotice,
+      });
+      expect(textOf(result.content)).toContain(`> ${expectedNotice}`);
+    },
+  );
+  it('omits notice when zip_code is used alone or blank zip_code falls through to coordinates', async () => {
+    mockGetCurrent.mockResolvedValue({ areas: [seattleObservation] });
+    const zipOnly = await runToolContract(airnowGetConditionsTool, { zip_code: '98108' });
+    expect((zipOnly.structuredContent as Record<string, unknown>).notice).toBeUndefined();
+    const blankZipWithCoords = await runToolContract(airnowGetConditionsTool, {
+      zip_code: '   ',
+      latitude: 47.6,
+      longitude: -122.3,
+    });
+    expect(mockGetCurrent).toHaveBeenLastCalledWith(
+      { kind: 'latlng', latitude: 47.6, longitude: -122.3 },
+      expect.anything(),
+    );
+    expect(
+      (blankZipWithCoords.structuredContent as Record<string, unknown>).notice,
+    ).toBeUndefined();
   });
   it('puts schema coordinate rejection on both surfaces before ZIP lookup', async () => {
     const result = await runToolContract(airnowGetConditionsTool, {

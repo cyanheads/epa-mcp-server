@@ -8,6 +8,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { formatHeading } from '@/mcp-server/tools/format-heading.js';
+import { formatNotice } from '@/mcp-server/tools/format-notice.js';
 import {
   normalizeDate,
   normalizeZip,
@@ -176,6 +177,16 @@ export const airnowGetConditionsTool = tool('epa_airnow_get_conditions', {
       ),
   }),
 
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('Present when zip_code took precedence over latitude or longitude.'),
+  },
+  enrichmentTrailer: {
+    notice: { render: formatNotice },
+  },
+
   errors: [
     {
       reason: 'no_location',
@@ -216,6 +227,16 @@ export const airnowGetConditionsTool = tool('epa_airnow_get_conditions', {
         'forecast_date_needs_forecast_mode',
         `forecast_date "${forecastDate}" only filters forecasts; current mode returns the latest observations.`,
       );
+    }
+
+    if (zip && (input.latitude !== undefined || input.longitude !== undefined)) {
+      const ignored =
+        input.latitude !== undefined && input.longitude !== undefined
+          ? 'latitude and longitude were'
+          : input.latitude !== undefined
+            ? 'latitude was'
+            : 'longitude was';
+      ctx.enrich.notice(`zip_code was used; ${ignored} ignored.`);
     }
 
     ctx.log.info('epa_airnow_get_conditions', {

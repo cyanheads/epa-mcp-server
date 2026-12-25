@@ -6,8 +6,7 @@
 
 /** Where to look up air quality: a ZIP code, or a latitude/longitude point. */
 export type AirNowLocation =
-  | { kind: 'zip'; zipCode: string }
-  | { kind: 'latlng'; latitude: number; longitude: number };
+  { kind: 'zip'; zipCode: string } | { kind: 'latlng'; latitude: number; longitude: number };
 
 /** Raw record from `observation/current/ziplatlong/` — one pollutant from its closest monitor. */
 export interface RawObservation {
