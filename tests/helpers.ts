@@ -45,8 +45,10 @@ export function expectValidationRejection(
 }
 
 /** Assert an unrecognized two-letter `state` was rejected as `invalid_state`, naming its recovery. */
-export function expectInvalidState(call: ToolCall): void {
-  const hint = invalidStateError.recovery;
+export function expectInvalidState(
+  call: ToolCall,
+  hint: string = invalidStateError.recovery,
+): void {
   expect(call.structuredContent).toMatchObject({
     error: {
       code: JsonRpcErrorCode.ValidationError,

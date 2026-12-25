@@ -155,6 +155,18 @@ export function pastEndSuffix(nextOffset: number | undefined, scope: string, nou
     : '.';
 }
 
+/**
+ * Message for an empty first page whose scan stopped early at `nextOffset`, naming how many
+ * upstream rows were checked and how to continue.
+ */
+export function earlyStopEmptyMessage(
+  subject: string,
+  nextOffset: number,
+  checkedNoun = 'records',
+): string {
+  return `No ${subject} in the first ${nextOffset.toLocaleString('en-US')} ${checkedNoun} checked; call again with offset ${nextOffset} to continue.`;
+}
+
 /** Enrichment fields for a list tool's `enrichment` block. Pair with {@link pagingTrailer}. */
 export const pagingEnrichment = {
   nextOffset: z.number().optional().describe('Next offset; absent on the last page.'),

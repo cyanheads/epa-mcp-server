@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clampLimit,
   continueGuidance,
+  earlyStopEmptyMessage,
   limitSchema,
   offsetSchema,
   pageLabel,
@@ -210,6 +211,17 @@ describe('continueGuidance', () => {
     expect(guidance).toContain('offset 200');
     expect(guidance.toLowerCase()).not.toContain('raise');
     expect(continueGuidance(100, 'inspections_offset')).toContain('inspections_offset 100');
+  });
+});
+
+describe('earlyStopEmptyMessage', () => {
+  it('formats the checked count and continuation offset for records and systems', () => {
+    expect(earlyStopEmptyMessage('Superfund sites matched', 1000)).toBe(
+      'No Superfund sites matched in the first 1,000 records checked; call again with offset 1000 to continue.',
+    );
+    expect(earlyStopEmptyMessage('water systems matched', 1000, 'systems')).toBe(
+      'No water systems matched in the first 1,000 systems checked; call again with offset 1000 to continue.',
+    );
   });
 });
 

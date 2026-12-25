@@ -7,9 +7,11 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import {
+  invalidPostalStateError,
   invalidStateError,
   normalizeChemicalId,
   normalizeDate,
+  normalizePostalState,
   normalizeState,
   normalizeStateList,
   normalizeTriFacilityId,
@@ -19,6 +21,7 @@ import {
   optionalDateSchema,
   optionalStateSchema,
   optionalZipSchema,
+  POSTAL_STATE_CODES,
   resolveStateName,
   STATE_CODES,
   stateListSchema,
@@ -120,11 +123,56 @@ describe('state', () => {
     }
   });
 
-  it('declares a contract entry whose recovery names the code form', () => {
+  it('declares contract entries whose recoveries name the allowed codes', () => {
     expect(invalidStateError.reason).toBe('invalid_state');
     expect(invalidStateError.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(invalidStateError.recovery).toContain('2-letter');
     expect(invalidStateError.recovery).toContain('01–10');
+    expect(invalidStateError.recovery).toContain('NN');
+    expect(invalidPostalStateError.reason).toBe('invalid_state');
+    expect(invalidPostalStateError.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(invalidPostalStateError.recovery).toContain('2-letter USPS');
+  });
+
+  it('normalizePostalState accepts USPS/territory codes (incl. PW, FM, MH, UM) and rejects 01–10 and NN', () => {
+    expect(POSTAL_STATE_CODES.size).toBe(60);
+    for (const code of ['WA', 'DC', 'PR', 'PW', 'FM', 'MH', 'UM']) {
+      expect(normalizePostalState(code)).toEqual({ state: code });
+    }
+    expect(normalizePostalState('Washington')).toEqual({
+      state: 'WA',
+      notice: 'state "Washington" read as WA',
+    });
+    expect(normalizePostalState('')).toEqual({});
+    expect(normalizePostalState(undefined)).toEqual({});
+    for (const code of ['01', '06', '10']) {
+      expect(() => normalizePostalState(code)).toThrow(McpError);
+      try {
+        normalizePostalState(code);
+      } catch (err) {
+        const mcp = err as McpError;
+        expect(mcp.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(mcp.data).toMatchObject({
+          reason: 'invalid_state',
+          state: code,
+          recovery: { hint: invalidPostalStateError.recovery },
+        });
+      }
+    }
+    for (const raw of ['NN', 'nn', 'Navajo Nation']) {
+      expect(() => normalizePostalState(raw)).toThrow(McpError);
+      try {
+        normalizePostalState(raw);
+      } catch (err) {
+        const mcp = err as McpError;
+        expect(mcp.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(mcp.data).toMatchObject({
+          reason: 'invalid_state',
+          state: 'NN',
+          recovery: { hint: expect.stringContaining('AZ, NM, or UT') },
+        });
+      }
+    }
   });
 
   it('maps every non-region STATE_CODES entry from its official name and listed variants', () => {

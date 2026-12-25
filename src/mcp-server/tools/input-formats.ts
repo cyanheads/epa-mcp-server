@@ -10,16 +10,42 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 import { formatNotice } from '@/mcp-server/tools/format-notice.js';
 
 /**
- * Every code an EPA upstream files records under: the 50 states, DC, the five inhabited
- * territories (PR, VI, GU, AS, MP), the freely associated states (FM, MH, PW), UM (US Minor
- * Outlying Islands), NN (Navajo Nation), and the EPA region codes 01–10 that SDWIS uses as
- * `primacy_agency_code` for tribal water systems.
+ * Every postal state and territory code filed across all EPA datasets: the 50 states, DC, the
+ * five inhabited territories (PR, VI, GU, AS, MP), the freely associated states (FM, MH, PW), and
+ * UM (US Minor Outlying Islands).
  */
-export const STATE_CODES: ReadonlySet<string> = new Set(
-  'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC PR VI GU AS MP FM MH PW UM NN 01 02 03 04 05 06 07 08 09 10'.split(
+export const POSTAL_STATE_CODES: ReadonlySet<string> = new Set(
+  'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC PR VI GU AS MP FM MH PW UM'.split(
     ' ',
   ),
 );
+
+/**
+ * Tribal and EPA region codes (`NN` for Navajo Nation and `01`–`10` for EPA regions) used as
+ * `primacy_agency_code` in SDWIS (`epa_water_search_systems`), never in TRI or Superfund.
+ */
+const TRIBAL_STATE_CODES: ReadonlySet<string> = new Set([
+  'NN',
+  '01',
+  '02',
+  '03',
+  '04',
+  '05',
+  '06',
+  '07',
+  '08',
+  '09',
+  '10',
+]);
+
+/**
+ * Every code an EPA upstream files records under: {@link POSTAL_STATE_CODES} plus
+ * {@link TRIBAL_STATE_CODES} (`NN` and EPA region codes `01`–`10` for SDWIS tribal systems).
+ */
+export const STATE_CODES: ReadonlySet<string> = new Set([
+  ...POSTAL_STATE_CODES,
+  ...TRIBAL_STATE_CODES,
+]);
 
 /**
  * Unambiguous full names (lowercased, single-space separated) for every non-region code in
@@ -166,7 +192,7 @@ const OPTIONAL_CHEMICAL_ID_PATTERN =
   /^\s*(?:(?:\d{2,7}-\d{2}-\d|\d{5,10}|[Nn]\d{3}|MIXTURE|TRD SECRT|NA|INVALID)\s*)?$/;
 
 const STATE_FORM =
-  'Expected a 2-letter USPS code such as "WA" or "PR". Tribal water systems, searched with epa_water_search_systems, file under an EPA region code 01–10.';
+  'Expected a 2-letter USPS code such as "WA" or "PR". Tribal water systems, searched with epa_water_search_systems, file under an EPA region code 01–10 or NN.';
 const ZIP_FORM =
   'Expected a 5-digit ZIP code such as "98108"; a ZIP+4 such as "98108-1234" is also accepted.';
 const DATE_FORM = 'Expected a calendar date as YYYY-MM-DD, such as "2026-11-02".';
@@ -377,17 +403,33 @@ export function isCalendarDate(date: string): boolean {
 }
 
 /**
- * Error contract entry for {@link normalizeState}'s membership check. Spread into the `errors[]`
- * of every tool that calls it.
+ * Error contract entry for {@link normalizeState}'s membership check on drinking-water searches
+ * (which accept EPA region codes `01`–`10` and `NN`). Spread into `errors[]`.
  */
 export const invalidStateError = {
   reason: 'invalid_state',
   code: JsonRpcErrorCode.ValidationError,
   when: 'state is not a US state, territory, or EPA region code.',
   recovery:
-    'Use a 2-letter USPS code such as WA, DC, or PR. Tribal water systems, searched with epa_water_search_systems, file under an EPA region code 01–10.',
+    'Use a 2-letter USPS code such as WA, DC, or PR. Tribal water systems, searched with epa_water_search_systems, file under an EPA region code 01–10 or NN.',
   thrownBy: 'service',
 } as const;
+
+/**
+ * Error contract entry for {@link normalizePostalState}'s membership check on TRI and Superfund
+ * searches (postal state/territory codes only; `01`–`10` and `NN` hold no rows there).
+ */
+export const invalidPostalStateError = {
+  reason: 'invalid_state',
+  code: JsonRpcErrorCode.ValidationError,
+  when: 'state is not a US state or territory postal code.',
+  recovery:
+    'Use a 2-letter USPS state or territory code such as WA, DC, or PR (EPA region codes 01–10 and NN apply only to epa_water_search_systems).',
+  thrownBy: 'service',
+} as const;
+
+const NAVAJO_POSTAL_RECOVERY =
+  'Search by the 2-letter USPS code of the state the site or facility is in (AZ, NM, or UT for Navajo Nation).';
 
 /**
  * Enrichment field for tools that normalize full state or territory names. Pair with
@@ -404,6 +446,37 @@ export const stateNoticeEnrichment = {
 export const stateNoticeTrailer = {
   stateNotice: { render: formatNotice },
 };
+
+/**
+ * A parsed `state` value for datasets that use USPS state/territory postal codes only (TRI and
+ * Superfund): rejects EPA region codes `01`–`10` and `NN` (including `"Navajo Nation"`) as
+ * `invalid_state` with dataset-specific recovery, without emitting a `stateNotice`.
+ * @throws McpError `ValidationError` with reason `invalid_state` when not in {@link POSTAL_STATE_CODES}.
+ */
+export function normalizePostalState(raw: string): { state: string; notice?: string };
+export function normalizePostalState(raw: string | undefined): { state?: string; notice?: string };
+export function normalizePostalState(raw: string | undefined): { state?: string; notice?: string } {
+  const normalized = normalizeState(raw);
+  if (!normalized.state || POSTAL_STATE_CODES.has(normalized.state)) return normalized;
+  if (normalized.state === 'NN') {
+    throw validationError(
+      'state "NN" (Navajo Nation) is not used by this dataset; search by the state the site is in (AZ, NM, or UT).',
+      {
+        reason: invalidPostalStateError.reason,
+        state: 'NN',
+        recovery: { hint: NAVAJO_POSTAL_RECOVERY },
+      },
+    );
+  }
+  throw validationError(
+    `state "${normalized.state}" is an EPA region code used only by epa_water_search_systems, not a US state or territory postal code.`,
+    {
+      reason: invalidPostalStateError.reason,
+      state: normalized.state,
+      recovery: { hint: invalidPostalStateError.recovery },
+    },
+  );
+}
 
 /**
  * A parsed `state` value as the upstreams match it: trimmed and uppercased 2-character code, or a
