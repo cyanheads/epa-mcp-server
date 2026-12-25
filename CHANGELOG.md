@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-25 · ⚠️ Breaking
+
+Single-request TRI Form R EZ totals and sorting, ECHO sorting, criminal case reports, DFR lead/copper, sanitary surveys, and informal actions, SDWIS name search, grouped Superfund contaminants, accent and place-variant folding, and mcp-ts-core 0.13.27 adoption.
+
 ## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-07
 
 Full US state and territory names across search tools, startup configuration-error banner for invalid server env values, 3-worker concurrent non-broad Superfund proximity scans, opt-in usage reporting, and mcp-ts-core 0.13.26 adoption.
