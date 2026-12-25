@@ -44,12 +44,19 @@ const CASE_PAGE = { defaultLimit: 25, cap: 2000 } as const;
 const CRIMINAL_EXCLUSION_NOTICE =
   'Criminal cases are excluded: ECHO records filing dates for civil cases only, so a filing-date range returns civil cases. Search case_type "criminal" without dates for criminal cases.';
 
+/** The notice a case_type "criminal" search scoped by registry_id carries. */
+const CRIMINAL_FACILITY_NOTICE =
+  'Criminal cases carry no facility ID in ECHO, so registry_id matches civil cases only. Omit registry_id and search by state or zip_code for criminal cases.';
+
+/** Linear pattern accepting a single 12-digit EPA Registry ID (trimmed) or blank (omitted). */
+const REGISTRY_ID_PATTERN = /^\s*(?:\d{12}\s*)?$/;
+
 /**
  * A YYYY-MM-DD date, or a blank string for none; surrounding whitespace is trimmed. Calendar
  * validity is checked in the handler.
  */
 const filingDate = z.union([
-  z.string().trim().length(0).describe('No bound'),
+  z.string().trim().length(0, 'Use the YYYY-MM-DD form, e.g. 2024-01-31.').describe('No bound'),
   z
     .string()
     .trim()
@@ -60,7 +67,7 @@ const filingDate = z.union([
 export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
   title: 'Search EPA Enforcement Cases',
   description:
-    "ECHO: Search EPA civil and criminal enforcement cases by state, ZIP code, regulatory program, case type, or filing-date range. Returns case identifier, case type and status, lead agency (EPA or state), primary law and section, enforcement outcome, federal and state penalties, cost recovery, compliance action and SEP costs, and filing, settlement, and closing dates. Case rows name no facility: pass a civil caseId to epa_echo_get_case for the facilities, defendants, and settlements behind it. Designed for area-level violation discovery — for a single known facility's enforcement history use epa_echo_get_facility instead. At least one of state or zip_code is required. Page past limit with offset and nextOffset.",
+    "ECHO: Search EPA civil and criminal enforcement cases by state, ZIP code, facility Registry ID, regulatory program, case type, or filing-date range, optionally sorted by federal penalty or filing date. Returns case identifier, case type and status, lead agency (EPA or state), primary law and section, enforcement outcome, federal and state penalties, cost recovery, compliance action and SEP costs, and filing, settlement, and closing dates. Pass registry_id for a facility's full civil case history beyond epa_echo_get_facility's five-year window (criminal cases carry no facility ID). Case rows name no facility: pass a caseId (civil or criminal) to epa_echo_get_case for the full report (facilities, defendants, settlements, or criminal proceedings). At least one of state, zip_code, or registry_id is required. Page past limit with offset and nextOffset.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -70,6 +77,16 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
     zip_code: zipListSchema(
       '5-digit ZIP codes of the case\'s facility locations, matching any of them; a ZIP+4 such as "98108-1234" searches its first five digits',
     ),
+    registry_id: z
+      .string()
+      .regex(
+        REGISTRY_ID_PATTERN,
+        'Expected a single 12-digit EPA Registry ID (e.g. "110000506079"). For an EPA program ID, call epa_echo_get_facility first to resolve its registryId.',
+      )
+      .optional()
+      .describe(
+        'Single 12-digit EPA FRS Registry ID (e.g. "110000506079"); scopes a search on its own for a facility\'s full civil case history (criminal cases carry no facility ID). Pass program IDs to epa_echo_get_facility first to resolve registryId.',
+      ),
     program: z
       .enum(['CAA', 'CWA', 'RCRA', 'SDWA', 'CERCLA', 'EPCRA', 'FIFRA', 'TSCA'])
       .optional()
@@ -92,6 +109,12 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
       .describe(
         'Latest filing date, inclusive (YYYY-MM-DD). Civil cases only. Omit, or pass "", for no upper bound.',
       ),
+    sort_by: z
+      .enum(['federal_penalty', 'date_filed'])
+      .optional()
+      .describe(
+        'Sort highest or newest first: federal_penalty or date_filed. Omit for ECHO default order.',
+      ),
     limit: limitSchema({ ...CASE_PAGE, noun: 'cases' }),
     offset: offsetSchema('cases'),
   }),
@@ -104,7 +127,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
             caseId: z
               .string()
               .optional()
-              .describe('Criminal ones start CR_; pass a civil one to epa_echo_get_case'),
+              .describe('Pass a caseId (civil or criminal CR_) to epa_echo_get_case'),
             caseName: z.string().optional().describe('Case name or docket number'),
             caseType: z
               .string()
@@ -152,7 +175,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
             'One case; caseStatus, enforcementOutcome, and the state/local penalty and cost fields are absent on criminal cases',
           ),
       )
-      .describe("Matching cases, ECHO's order"),
+      .describe('Matching cases, in sort_by or ECHO order'),
     totalCount: z.number().describe('Matches before limit and offset'),
     message: z.string().optional().describe('Recovery hint on an empty page; absent otherwise.'),
   }),
@@ -165,7 +188,7 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
       .string()
       .optional()
       .describe(
-        'Present when a filing-date range with case_type "all" dropped criminal cases, or when more cases follow (names the offset).',
+        'Present when criminal cases are excluded by filing dates or registry_id, or when more cases follow (names the offset).',
       ),
   },
   enrichmentTrailer: {
@@ -178,8 +201,9 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
     {
       reason: 'no_geographic_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Neither state nor zip_code was given.',
-      recovery: 'Provide at least one of state or zip_code to scope the enforcement case search.',
+      when: 'None of state, zip_code, or registry_id was given.',
+      recovery:
+        'Provide at least one of state, zip_code, or registry_id to scope the enforcement case search.',
     },
     {
       reason: 'invalid_date',
@@ -206,10 +230,11 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
     // A blank optional value reads as omitted.
     const { states, notice: stateNotice } = normalizeStateList(input.state);
     const zipCodes = normalizeZipList(input.zip_code);
-    if (!states && !zipCodes) {
+    const registryId = input.registry_id?.trim() || undefined;
+    if (!states && !zipCodes && !registryId) {
       throw ctx.fail(
         'no_geographic_filter',
-        'At least one of state or zip_code is required to search enforcement cases.',
+        'At least one of state, zip_code, or registry_id is required to search enforcement cases.',
       );
     }
 
@@ -246,10 +271,12 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
     ctx.log.info('epa_echo_search_violations', {
       states,
       zipCodes,
+      registryId,
       program: input.program,
       caseType: input.case_type,
       dateFiledStart,
       dateFiledEnd,
+      sortBy: input.sort_by,
       limit,
       offset: input.offset,
     });
@@ -258,10 +285,12 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
       {
         ...(states && { states }),
         ...(zipCodes && { zipCodes }),
+        ...(registryId && { registryId }),
         ...(input.program && { program: input.program }),
         ...(input.case_type && { caseType: input.case_type }),
         ...(dateFiledStart && { dateFiledStart }),
         ...(dateFiledEnd && { dateFiledEnd }),
+        ...(input.sort_by && { sortBy: input.sort_by }),
         limit,
         offset: input.offset,
       },
@@ -272,14 +301,17 @@ export const echoSearchViolationsTool = tool('epa_echo_search_violations', {
     echoQuery(ctx, [
       states && equalsTerm('state', states.join(',')),
       zipCodes && equalsTerm('zip_code', zipCodes.join(',')),
+      registryId && equalsTerm('registry_id', registryId),
       input.program && equalsTerm('program', input.program),
       input.case_type !== 'all' && equalsTerm('case_type', input.case_type),
       page.filedDateRange && equalsTerm('date_filed_start', page.filedDateRange.start),
       page.filedDateRange && equalsTerm('date_filed_end', page.filedDateRange.end),
+      input.sort_by && equalsTerm('sort_by', input.sort_by),
     ]);
     if (page.nextOffset !== undefined) ctx.enrich({ nextOffset: page.nextOffset });
     const notice = [
       dated && input.case_type === 'all' && CRIMINAL_EXCLUSION_NOTICE,
+      registryId && input.case_type === 'criminal' && CRIMINAL_FACILITY_NOTICE,
       page.nextOffset !== undefined && continueGuidance(page.nextOffset),
     ]
       .filter(Boolean)

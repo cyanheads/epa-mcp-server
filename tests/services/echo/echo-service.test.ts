@@ -20,12 +20,22 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callBudget } from '@/services/call-budget.js';
-import { EchoService } from '@/services/echo/echo-service.js';
-import { answerAfter, hang, track } from '../../helpers.js';
+import {
+  EchoService,
+  foldEchoAccents,
+  formatEchoPlaceParam,
+  formatFacilityNameParam,
+} from '@/services/echo/echo-service.js';
+import type { EpaCaseReport, EpaCivilCaseReport } from '@/services/echo/types.js';
+import { answerAfter, expectLinearCpu, hang, track } from '../../helpers.js';
 import {
   CASE_INFO_03_2014_7010_INLINE,
+  CASE_INFO_FACILITY_110000506079,
+  CASE_INFO_FACILITY_110000506079_CR,
+  CASE_INFO_LA_2020,
   CASE_INFO_WA_2024_CIVIL,
   CASE_INFO_WA_CRIMINAL,
+  CASE_PAGE_LA_2020_SORT13_P1,
   CASE_PAGE_WA_2024_CIVIL,
   CASE_PAGE_WA_CRIMINAL,
   CASE_REPORT_03_2014_7010,
@@ -33,25 +43,38 @@ import {
   CASE_REPORT_10_2026_0276,
   CASE_REPORT_INVALID,
   CASE_REPORT_WA_100446,
+  CRCASE_REPORT_200,
+  CRCASE_REPORT_1053,
+  CRCASE_REPORT_1105,
+  CRCASE_REPORT_1270,
+  CRCASE_REPORT_INVALID_999999,
   DFR_BOEING_110017848105,
   DFR_BOEING_COMPLIANCE_SECTIONS_110017848105,
+  DFR_BOEING_NOTICES_110017848105,
   DFR_EFFLUENT_SERIES_S_R_AND_LIMIT_VIOLATION,
   DFR_EIS_ONLY_110000897646,
+  DFR_EMPTY_MALFORMED_12345,
+  DFR_FLINT_MI0002310,
   DFR_HPV_OPEN_110059763536,
   DFR_HPV_RESOLVED_110008170237,
   DFR_PERMITS_110008170237,
+  DFR_PHILLIPS66_110007182360,
   DFR_RCRA_ONLY_110005318012,
   DFR_RCRA_VIOLATION_SHAPES_110000459995,
   DFR_RMP_ONLY_110000536661,
   DFR_SDWIS_WA5300484,
   DFR_SDWIS_WA5389080,
   DFR_THREE_TRI_IDS_110015969941,
+  DFR_TRUNCATED_EMPTY_MULTIPLE_FRS,
   DFR_USNR_110070322017,
   FACILITY_INFO_BOEING_110017848105,
   FACILITY_INFO_RCRA_ONLY_110005318012,
   FACILITY_INFO_USNR_110070322017,
   FACILITY_SEARCH_AIR_98108,
   FACILITY_SEARCH_AIR_98108_PAGE,
+  FACILITY_SEARCH_LA_NAICS_325,
+  FACILITY_SEARCH_LA_NAICS_325_SORT138_P1,
+  FACILITY_SEARCH_MN_BRACED_3M,
   FACILITY_SEARCH_NUCOR_WA,
   FACILITY_SEARCH_NUCOR_WA_PAGE,
   FACILITY_SEARCH_SDWA_98108_INLINE,
@@ -102,7 +125,7 @@ function stubFetch(respond: (url: URL) => unknown): URL[] {
 }
 
 /** The `qcolumns` the facility search requests: the ECHO columns its rows map. */
-const SEARCH_QCOLUMNS = '1,2,3,4,5,6,7,19,20,28,38,43,62,70,83,93,100,101,102,103';
+const SEARCH_QCOLUMNS = '1,2,3,4,5,6,7,19,20,28,37,38,43,62,70,83,93,100,101,102,103,138';
 
 /** The package identity the framework reads from package.json into AppConfig.pkg. */
 const PACKAGE = { name: '@cyanheads/epa-mcp-server', version: '9.8.7' };
@@ -964,6 +987,112 @@ describe('EchoService.fetchJson retry classification', () => {
     expect(error).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
       data: { reason: 'facility_not_found', registryId: 'ABCXYZ' },
+    });
+  });
+
+  describe('regression #90: unknown short numeric ID malformed get_dfr sentinel', () => {
+    it.each(['12345', '54321', '77507', '123456', '9999999'])(
+      'maps the trailing-comma MultipleFRSFacilities sentinel for %s to facility_not_found in one request',
+      async (id) => {
+        const urls: URL[] = [];
+        vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+          urls.push(new URL(String(input)));
+          return Promise.resolve(new Response(DFR_EMPTY_MALFORMED_12345, { status: 200 }));
+        });
+
+        const error = await settle(newService().getFacility(id, createMockContext()));
+
+        expect(urls.map(endpointOf)).toEqual(['dfr_rest_services.get_dfr']);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          message: `No facility found for ID "${id}".`,
+          data: { reason: 'facility_not_found', registryId: id },
+        });
+      },
+    );
+
+    it('keeps a truncated get_dfr body starting with empty MultipleFRSFacilities as SerializationError', async () => {
+      const urls: URL[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        urls.push(new URL(String(input)));
+        return Promise.resolve(new Response(DFR_TRUNCATED_EMPTY_MULTIPLE_FRS, { status: 200 }));
+      });
+
+      const error = await settle(newService().getFacility('12345', createMockContext()));
+
+      expect(urls.map(endpointOf)).toEqual(['dfr_rest_services.get_dfr']);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.SerializationError,
+        message: 'ECHO returned a response that is not JSON.',
+      });
+    });
+
+    it('keeps non-DFR endpoints returning the same malformed sentinel as SerializationError', async () => {
+      const urls: URL[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        urls.push(new URL(String(input)));
+        return Promise.resolve(new Response(DFR_EMPTY_MALFORMED_12345, { status: 200 }));
+      });
+
+      const error = await settle(
+        newService().searchFacilities({ states: ['WA'], limit: 1 }, createMockContext()),
+      );
+
+      expect(urls.map(endpointOf)).toEqual(['echo_rest_services.get_facility_info']);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.SerializationError,
+        message: 'ECHO returned a response that is not JSON.',
+      });
+    });
+
+    it('still resolves a valid short numeric ID (38047) to its full facility profile', async () => {
+      vi.useRealTimers();
+      const urls = stubFacility(DFR_PHILLIPS66_110007182360);
+
+      const profile = await newService().getFacility('38047', createMockContext());
+
+      expect(urls.map(endpointOf)).toEqual([
+        'dfr_rest_services.get_dfr',
+        'echo_rest_services.get_facility_info',
+      ]);
+      expect(profile.registryId).toBe('110007182360');
+      expect(profile.name).toBe('PHILLIPS 66 CO - SWEENY REFINERY');
+    });
+
+    it('matches the malformed sentinel across arbitrary whitespace, never when extra content follows', async () => {
+      const urls: URL[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        urls.push(new URL(String(input)));
+        return Promise.resolve(
+          new Response(
+            '  {\r\n\t"Results" : { "Message" : "Success" , "MultipleFRSFacilities" : { } , } }\r\n',
+            { status: 200 },
+          ),
+        );
+      });
+
+      const notFoundErr = await settle(newService().getFacility('12345', createMockContext()));
+      expect(urls).toHaveLength(1);
+      expect(notFoundErr).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'facility_not_found', registryId: '12345' },
+      });
+
+      vi.restoreAllMocks();
+      const extraUrls: URL[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        extraUrls.push(new URL(String(input)));
+        return Promise.resolve(
+          new Response(
+            '{"Results":{"Message":"Success","MultipleFRSFacilities":{},"RegistryID":"1100"',
+            { status: 200 },
+          ),
+        );
+      });
+
+      const serErr = await settle(newService().getFacility('12345', createMockContext()));
+      expect(extraUrls).toHaveLength(1);
+      expect(serErr).toMatchObject({ code: JsonRpcErrorCode.SerializationError });
     });
   });
 
@@ -2156,13 +2285,17 @@ describe('regression #53: EchoService.searchViolations pages by offset', () => {
 });
 
 describe('regression #59: EchoService.getCase', () => {
-  const facilityIds = (report: { facilities: Array<{ registryId?: string }> }) =>
+  const civil = (report: EpaCaseReport): EpaCivilCaseReport => {
+    if (report.caseType === 'Criminal') throw new Error('Expected civil case report');
+    return report;
+  };
+  const facilityIds = (report: EpaCivilCaseReport) =>
     report.facilities.map((facility) => facility.registryId);
 
   it('reads one get_case_report and merges the Facilities rows of each Registry ID', async () => {
     const urls = stubFetch(() => CASE_REPORT_03_2014_7010);
 
-    const report = await newService().getCase('03-2014-7010', createMockContext());
+    const report = civil(await newService().getCase('03-2014-7010', createMockContext()));
 
     expect(urls).toHaveLength(1);
     expect(endpointOf(urls[0]!)).toBe('case_rest_services.get_case_report');
@@ -2208,7 +2341,7 @@ describe('regression #59: EchoService.getCase', () => {
   it('maps the case, its defendants, laws, milestones, pollutants, and conclusions', async () => {
     stubFetch(() => CASE_REPORT_03_2014_7010);
 
-    const report = await newService().getCase('03-2014-7010', createMockContext());
+    const report = civil(await newService().getCase('03-2014-7010', createMockContext()));
     const { facilities, summary, ...rest } = report;
 
     expect(facilities).toHaveLength(7);
@@ -2282,7 +2415,7 @@ describe('regression #59: EchoService.getCase', () => {
   it('maps an administrative case: two defendants, complying actions, and a pollutant reduction', async () => {
     stubFetch(() => CASE_REPORT_10_2026_0276);
 
-    const report = await newService().getCase('10-2026-0276', createMockContext());
+    const report = civil(await newService().getCase('10-2026-0276', createMockContext()));
 
     expect(facilityIds(report)).toEqual(['110071860973']);
     expect(report.facilities[0]).toMatchObject({
@@ -2322,7 +2455,7 @@ describe('regression #59: EchoService.getCase', () => {
   it('maps a state-led case with no defendants, leaving its compliance schedules out', async () => {
     stubFetch(() => CASE_REPORT_WA_100446);
 
-    const report = await newService().getCase('WA-100446', createMockContext());
+    const report = civil(await newService().getCase('WA-100446', createMockContext()));
 
     expect(facilityIds(report)).toEqual(['110015554425']);
     expect(report.facilities[0]).toMatchObject({ zip: '98593-0178', naicsCodes: [] });
@@ -2334,7 +2467,7 @@ describe('regression #59: EchoService.getCase', () => {
   it('maps Supplemental Environmental Projects with their cost', async () => {
     stubFetch(() => CASE_REPORT_06_2001_0066);
 
-    const report = await newService().getCase('06-2001-0066', createMockContext());
+    const report = civil(await newService().getCase('06-2001-0066', createMockContext()));
 
     expect(report.facilities.map((facility) => facility.sicCodes)).toEqual([['2813'], ['2813']]);
     expect(report.pollutants).toEqual([{ name: 'HCFC [hydrochlorofluorocarbons]' }]);
@@ -2409,6 +2542,305 @@ describe('regression #59: EchoService.getCase', () => {
         data: { reason: 'retry_deadline_exceeded', deadlineMs: 50_000 },
       });
       expect(urls.map(endpointOf)).toEqual(['case_rest_services.get_case_report']);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+});
+
+describe('issue #98: EchoService.getCase criminal cases', () => {
+  it.each(['CR_1270', 'cr_1270'])(
+    'routes %s to get_crcase_report in one request and maps defendants, proceedings, and location',
+    async (inputId) => {
+      const urls = stubFetch(() => CRCASE_REPORT_1270);
+
+      const report = await newService().getCase(inputId, createMockContext());
+
+      expect(urls).toHaveLength(1);
+      expect(endpointOf(urls[0]!)).toBe('case_rest_services.get_crcase_report');
+      expect(urls[0]!.searchParams.get('p_id')).toBe('1270');
+      expect(urls[0]!.searchParams.get('output')).toBe('JSON');
+      expect(report).toEqual({
+        caseId: 'CR_1270',
+        caseType: 'Criminal',
+        fiscalYear: 2007,
+        statutes: 'MARPOL Protocol - Prevention of Pollution from Ships',
+        citations: '33 U.S.C. 1908(a)',
+        summary: CRCASE_REPORT_1270.Results.CRCaseInformation.CaseSummary,
+        defendants: [
+          {
+            name: 'Ilias Ntais',
+            defendantType: 'Principal Defendant',
+            district: 'W.D.',
+            state: 'WA',
+            docketNumber: 'CR06-5661RBL',
+          },
+          {
+            name: 'Irika Maritime SA',
+            defendantType: 'Defendant',
+            district: 'W.D.',
+            state: 'WA',
+            docketNumber: 'CR06-5661RBL',
+          },
+        ],
+        proceedings: [
+          {
+            date: '11/03/2006',
+            description: CRCASE_REPORT_1270.Results.CRDetails[0]!.DetailDesc,
+            citations: '33 U.S.C. 1908(a)',
+          },
+          {
+            date: '12/12/2006',
+            description: CRCASE_REPORT_1270.Results.CRDetails[1]!.DetailDesc,
+          },
+          {
+            date: '01/23/2007',
+            description: CRCASE_REPORT_1270.Results.CRDetails[2]!.DetailDesc,
+          },
+        ],
+        locations: [
+          {
+            state: 'WA',
+            epaRegion: '10',
+            latitude: 45.6435,
+            longitude: -122.7023,
+          },
+        ],
+      });
+      expect(report).not.toHaveProperty('facilities');
+      expect(report).not.toHaveProperty('lawsAndSections');
+      expect(report).not.toHaveProperty('pollutants');
+      expect(report).not.toHaveProperty('milestones');
+      expect(report).not.toHaveProperty('enforcementConclusions');
+    },
+  );
+
+  it('maps CR_200: empty defendants, drops all-null location, omits statutes, parses 1986 dates', async () => {
+    stubFetch(() => CRCASE_REPORT_200);
+
+    const report = await newService().getCase('CR_200', createMockContext());
+
+    expect(report).toMatchObject({
+      caseId: 'CR_200',
+      caseType: 'Criminal',
+      fiscalYear: 1986,
+      citations: '33 U.S.C. 1344, 33 U.S.C. 1346, 33 U.S.C. 1319(c)(1)(A), 18 U.S.C. 1001',
+      defendants: [],
+      locations: [],
+    });
+    expect(report).not.toHaveProperty('statutes');
+    expect(
+      (report as { proceedings?: Array<{ date?: string }> }).proceedings?.map((p) => p.date),
+    ).toEqual(['05/08/1986', '08/01/1986', '08/07/1986']);
+  });
+
+  it('maps CR_1053: omits null citations and converts 1999→2000 dates', async () => {
+    stubFetch(() => CRCASE_REPORT_1053);
+
+    const report = await newService().getCase('CR_1053', createMockContext());
+
+    expect(report).toMatchObject({
+      caseId: 'CR_1053',
+      caseType: 'Criminal',
+      fiscalYear: 2000,
+      statutes: 'Clean Water Act',
+    });
+    expect(report).not.toHaveProperty('citations');
+    expect(
+      (report as { proceedings?: Array<{ date?: string }> }).proceedings?.map((p) => p.date),
+    ).toEqual(['12/09/1999', '07/14/2000']);
+  });
+
+  it('maps CR_1105: returns 2 locations (LA, MS) and dates crossing 1998→2001', async () => {
+    stubFetch(() => CRCASE_REPORT_1105);
+
+    const report = await newService().getCase('CR_1105', createMockContext());
+
+    expect(report).toMatchObject({
+      caseId: 'CR_1105',
+      caseType: 'Criminal',
+      fiscalYear: 2000,
+      locations: [
+        { state: 'LA', epaRegion: '06', latitude: 32.35244, longitude: -90.8777 },
+        { state: 'MS', epaRegion: '04', latitude: 32.35244, longitude: -90.8777 },
+      ],
+    });
+    expect(
+      (report as { proceedings?: Array<{ date?: string }> }).proceedings?.map((p) => p.date),
+    ).toEqual(['08/27/1998', '02/22/1999', '02/23/1999', '07/08/1999', '10/25/1999', '03/01/2001']);
+  });
+
+  it('pivots two-digit years at the current UTC year, keeps non-DD-MON-YY verbatim, falls back to suffix for caseId, and keeps 0 coordinates', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-06-15T00:00:00Z'));
+      stubFetch(() => ({
+        Results: {
+          Message: 'Success',
+          CRCaseInformation: {
+            CaseIdentifier: null,
+            FiscalYear: '2026',
+            Statutes: null,
+            Citations: null,
+            CaseSummary: null,
+          },
+          CRDefendants: [],
+          CRDetails: [
+            { DetailDate: '15-JUN-26', DetailDesc: 'current year', DetailCitations: null },
+            { DetailDate: '15-JUN-27', DetailDesc: 'above current year', DetailCitations: null },
+            { DetailDate: '11/03/2006', DetailDesc: 'already slash', DetailCitations: null },
+            { DetailDate: '03-FOO-06', DetailDesc: 'bad month', DetailCitations: null },
+            { DetailDate: '32-JAN-06', DetailDesc: 'bad day', DetailCitations: null },
+            { DetailDate: null, DetailDesc: 'no date', DetailCitations: null },
+          ],
+          Locations: [
+            {
+              City: null,
+              State: null,
+              County: null,
+              Zip: null,
+              EPARegion: null,
+              Latitude: '0',
+              Longitude: '0',
+            },
+          ],
+        },
+      }));
+
+      const report = await newService().getCase('cr_42', createMockContext());
+
+      expect(report).toMatchObject({
+        caseId: 'CR_42',
+        caseType: 'Criminal',
+        fiscalYear: 2026,
+        locations: [{ latitude: 0, longitude: 0 }],
+      });
+      expect(
+        (report as { proceedings?: Array<{ date?: string; description?: string }> }).proceedings,
+      ).toEqual([
+        { date: '06/15/2026', description: 'current year' },
+        { date: '06/15/1927', description: 'above current year' },
+        { date: '11/03/2006', description: 'already slash' },
+        { date: '03-FOO-06', description: 'bad month' },
+        { date: '32-JAN-06', description: 'bad day' },
+        { description: 'no date' },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['CR_', 'cr_', 'CR_abc', 'CR_0', 'CR_00', 'CR_-1', 'CR_1.5', 'CR_01270'])(
+    'rejects invalid criminal case ID %j locally as case_not_found with 0 upstream requests',
+    async (caseId) => {
+      const urls = stubFetch(() => CRCASE_REPORT_1270);
+
+      const error = await newService()
+        .getCase(caseId, createMockContext())
+        .catch((e: unknown) => e);
+
+      expect(urls).toHaveLength(0);
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'case_not_found', caseId },
+      });
+      expect((error as McpError).message).not.toContain('civil');
+    },
+  );
+
+  it('fails CR_999999 after 1 request (zero retries) as case_not_found', async () => {
+    const urls = stubFetch(() => CRCASE_REPORT_INVALID_999999);
+
+    const error = await newService()
+      .getCase('CR_999999', createMockContext())
+      .catch((e: unknown) => e);
+
+    expect(urls).toHaveLength(1);
+    expect(endpointOf(urls[0]!)).toBe('case_rest_services.get_crcase_report');
+    expect(urls[0]!.searchParams.get('p_id')).toBe('999999');
+    expect(error).toBeInstanceOf(McpError);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'case_not_found', caseId: 'CR_999999' },
+    });
+    expect((error as McpError).message).not.toContain('civil');
+  });
+
+  it.each([
+    [
+      'empty CRCaseInformation object',
+      { Results: { CRCaseInformation: {}, CRDefendants: [], CRDetails: [], Locations: [] } },
+    ],
+    [
+      'all-null CRCaseInformation fields with empty lists',
+      {
+        Results: {
+          CRCaseInformation: {
+            CaseIdentifier: null,
+            FiscalYear: null,
+            Statutes: null,
+            Citations: null,
+            CaseSummary: null,
+          },
+          CRDefendants: [],
+          CRDetails: [],
+          Locations: [],
+        },
+      },
+    ],
+  ])('throws case_not_found when get_crcase_report returns %s', async (_label, body) => {
+    const urls = stubFetch(() => body);
+
+    const error = await newService()
+      .getCase('CR_9003', createMockContext())
+      .catch((e: unknown) => e);
+
+    expect(urls).toHaveLength(1);
+    expect(error).toBeInstanceOf(McpError);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { reason: 'case_not_found', caseId: 'CR_9003' },
+    });
+  });
+
+  describe('retries and deadline on get_crcase_report', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('retries an unrecognized top-level get_crcase_report Error four times as ServiceUnavailable', async () => {
+      const urls = stubFetch(() => ({ Error: { ErrorMessage: 'Unavailable' } }));
+
+      const call = track(newService().getCase('CR_1270', createMockContext()));
+      await vi.runAllTimersAsync();
+
+      expect(urls.map(endpointOf)).toEqual(Array(4).fill('case_rest_services.get_crcase_report'));
+      expect(call.error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: 'ECHO API error: Unavailable (failed after 4 attempts)',
+      });
+    });
+
+    it('a hung get_crcase_report ends as a Timeout at 50 s', async () => {
+      const urls: URL[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+        urls.push(new URL(String(input)));
+        return hang(init?.signal);
+      });
+
+      const call = track(newService().getCase('CR_1270', createMockContext()));
+      await vi.advanceTimersByTimeAsync(49_999);
+      expect(call.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(call.error).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'retry_deadline_exceeded', deadlineMs: 50_000 },
+      });
+      expect(urls.map(endpointOf)).toEqual(['case_rest_services.get_crcase_report']);
       expect(vi.getTimerCount()).toBe(0);
     });
   });
@@ -3577,4 +4009,693 @@ describe('regression #52: EchoService.findCurrentSdwViolators', () => {
       });
     });
   });
+});
+
+describe('regression #101: lead and copper, sanitary surveys, and informal actions from get_dfr', () => {
+  it('maps Flint (MI0002310) lead samples, sanitary surveys, and official SDWA informal actions with zero extra requests', async () => {
+    const urls = stubFacility(DFR_FLINT_MI0002310);
+
+    const profile = await newService().getFacility('MI0002310', createMockContext());
+
+    expect(urls.map(endpointOf)).toEqual([
+      'dfr_rest_services.get_dfr',
+      'echo_rest_services.get_facility_info',
+    ]);
+    expect(profile.leadAndCopper).toBeDefined();
+    expect(profile.leadAndCopper!.leadActionLevel).toBe('0.015 mg/L');
+    expect(profile.leadAndCopper!.copperActionLevel).toBe('1.3 mg/L');
+    expect(profile.leadAndCopper!.leadSamples).toHaveLength(10);
+    expect(profile.leadAndCopper!.leadSamples[0]).toEqual({
+      sourceId: 'MI0002310',
+      value: 0.003,
+      units: 'mg/L',
+      period: '2026-01-01 - 2026-06-30',
+    });
+    expect(Math.max(...profile.leadAndCopper!.leadSamples.map((s) => s.value ?? 0))).toBe(0.01);
+    expect(profile.leadAndCopper!.copperSamples).toEqual([]);
+
+    expect(profile.sanitarySurveys).toHaveLength(2);
+    expect(profile.sanitarySurveys![0]).toMatchObject({
+      sourceId: 'MI0002310',
+      visitDate: '01/21/2026',
+      visitType: 'Sanitary Survey, Complete',
+      agency: 'State',
+    });
+    expect(profile.sanitarySurveys![0]!.findings).toHaveLength(11);
+    expect(profile.sanitarySurveys![0]!.findings).toEqual(
+      expect.arrayContaining([
+        { category: 'Distribution', code: 'S', description: 'Significant deficiencies.' },
+        { category: 'Financial', code: 'S', description: 'Significant deficiencies.' },
+      ]),
+    );
+    expect(profile.sanitarySurveys![1]!.visitDate).toBe('11/06/2023');
+
+    expect(profile.informalActionsTotal).toBe(3);
+    expect(profile).not.toHaveProperty('informalActionsNextOffset');
+    expect(profile.informalActions).toEqual([
+      {
+        noticeDate: '11/16/2024',
+        statute: 'SDWA',
+        sourceId: 'MI0002310',
+        actionType: 'State Violation/Reminder Notice',
+        leadAgency: 'State',
+        enforcementId: '750',
+        official: true,
+      },
+      {
+        noticeDate: '10/17/2024',
+        statute: 'SDWA',
+        sourceId: 'MI0002310',
+        actionType: 'State Violation/Reminder Notice',
+        leadAgency: 'State',
+        enforcementId: '751',
+        official: true,
+      },
+      {
+        noticeDate: '10/17/2024',
+        statute: 'SDWA',
+        sourceId: 'MI0002310',
+        actionType: 'State Public Notification requested',
+        leadAgency: 'State',
+        enforcementId: '752',
+        official: true,
+      },
+    ]);
+  });
+
+  it('maps Phillips 66 Sweeny (110007182360): 0 mg/L lead sample, copper exceedance, 2 surveys, and 14 mixed official/unofficial actions', async () => {
+    stubFacility(DFR_PHILLIPS66_110007182360);
+
+    const profile = await newService().getFacility('110007182360', createMockContext());
+
+    expect(profile.leadAndCopper!.leadSamples).toHaveLength(6);
+    // Zero reading must be preserved numerically, never dropped as falsy.
+    expect(
+      profile.leadAndCopper!.leadSamples.find((s) => s.period === '2024-01-01 - 2024-12-31'),
+    ).toEqual({
+      sourceId: 'TX0200237',
+      value: 0,
+      units: 'mg/L',
+      period: '2024-01-01 - 2024-12-31',
+    });
+    expect(profile.leadAndCopper!.copperSamples).toEqual([
+      {
+        sourceId: 'TX0200237',
+        value: 1.7026,
+        units: 'mg/L',
+        period: '2025-01-01 - 2025-06-30',
+      },
+    ]);
+    expect(profile.leadAndCopper!.copperActionLevel).toBe('1.3 mg/L');
+    expect(profile.sanitarySurveys).toHaveLength(2);
+    expect(profile.informalActionsTotal).toBe(14);
+    expect(
+      profile.informalActions.filter((a) => a.statute === 'CWA' && a.official === false),
+    ).toHaveLength(7);
+    expect(
+      profile.informalActions.filter((a) => a.statute === 'RCRA' && a.official === true),
+    ).toHaveLength(2);
+    expect(
+      profile.informalActions.filter((a) => a.statute === 'SDWA' && a.official === true),
+    ).toHaveLength(5);
+    expect(profile.informalActions[0]).toMatchObject({
+      noticeDate: '10/13/2025',
+      statute: 'CWA',
+      official: false,
+    });
+  });
+
+  it('returns empty SDWA lists without fabricating action levels when an SDWA system sends {} (WA5389080)', async () => {
+    stubFacility({
+      Results: {
+        ...DFR_SDWIS_WA5389080.Results,
+        LeadAndCopperRule5Yr: {},
+        SanitarySurveys: {},
+        Notices: {},
+      },
+    });
+
+    const profile = await newService().getFacility('WA5389080', createMockContext());
+
+    expect(profile.programs.sdwa).toBe(true);
+    expect(profile.leadAndCopper).toEqual({ leadSamples: [], copperSamples: [] });
+    expect(profile.sanitarySurveys).toEqual([]);
+    expect(profile.informalActions).toEqual([]);
+    expect(profile.informalActionsTotal).toBe(0);
+    expect(profile).not.toHaveProperty('informalActionsNextOffset');
+  });
+
+  it('omits leadAndCopper and sanitarySurveys on non-SDWA facilities and returns 11 official actions for Boeing (110017848105)', async () => {
+    stubFacility({
+      Results: {
+        ...DFR_BOEING_110017848105.Results,
+        ...DFR_BOEING_NOTICES_110017848105,
+      },
+    });
+
+    const profile = await newService().getFacility('110017848105', createMockContext());
+
+    expect(profile.programs.sdwa).toBe(false);
+    expect(profile).not.toHaveProperty('leadAndCopper');
+    expect(profile).not.toHaveProperty('sanitarySurveys');
+    expect(profile.informalActionsTotal).toBe(11);
+    expect(profile.informalActions.filter((a) => a.statute === 'CAA' && a.official)).toHaveLength(
+      8,
+    );
+    expect(profile.informalActions.filter((a) => a.statute === 'RCRA' && a.official)).toHaveLength(
+      3,
+    );
+    expect(profile.informalActions[0]).toMatchObject({
+      noticeDate: '09/22/2026',
+      statute: 'CAA',
+      enforcementId: 'WAPSCAI000000000000002022',
+    });
+  });
+
+  it('handles sparse sanitary survey findings and multi-source lead/copper sorting cleanly', async () => {
+    stubFacility({
+      Results: {
+        ...DFR_SDWIS_WA5389080.Results,
+        LeadAndCopperRule5Yr: {
+          Sources: [
+            {
+              SourceID: 'WA0000002',
+              PbALE: null,
+              PbALEValue: '0.015',
+              PbALEUnits: 'mg/L',
+              LeadSamples: [
+                { PB90Value: '.002', PB90Units: 'mg/L', PB90Dates: '2024-01-01 - 2024-06-30' },
+              ],
+              CopperSamples: [],
+            },
+            {
+              SourceID: 'WA0000001',
+              LeadSamples: [
+                { PB90Value: '.004', PB90Units: 'mg/L', PB90Dates: '2025-01-01 - 2025-06-30' },
+              ],
+              CopperSamples: [],
+            },
+          ],
+        },
+        SanitarySurveys: {
+          Sources: [
+            {
+              SanitarySurvey: [
+                {
+                  SourceID: 'WA5389080',
+                  VisitDate: '02/01/2024',
+                  Distribution: 'S',
+                  DistributionDesc: null,
+                  Financial: null,
+                  FinancialDesc: null,
+                },
+                {
+                  SourceID: 'WA5389080',
+                  VisitDate: '06/15/2025',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const profile = await newService().getFacility('WA5389080', createMockContext());
+
+    expect(profile.leadAndCopper).toEqual({
+      leadActionLevel: '0.015 mg/L',
+      leadSamples: [
+        { sourceId: 'WA0000001', value: 0.004, units: 'mg/L', period: '2025-01-01 - 2025-06-30' },
+        { sourceId: 'WA0000002', value: 0.002, units: 'mg/L', period: '2024-01-01 - 2024-06-30' },
+      ],
+      copperSamples: [],
+    });
+    expect(profile.sanitarySurveys).toEqual([
+      { sourceId: 'WA5389080', visitDate: '06/15/2025', findings: [] },
+      {
+        sourceId: 'WA5389080',
+        visitDate: '02/01/2024',
+        findings: [{ category: 'Distribution', code: 'S' }],
+      },
+    ]);
+  });
+
+  it('pages informal actions deterministically across offsets despite repeating EnfIdentifier and shuffled upstream order', async () => {
+    const notices = Array.from({ length: 60 }, (_, i) => ({
+      Statute: i % 2 === 0 ? 'RCRA' : 'CAA',
+      SourceID: `SRC-${String(i % 10).padStart(2, '0')}`,
+      ActionType: i % 3 === 0 ? 'WRITTEN INFORMAL' : 'Notice of Violation',
+      LeadAgency: i % 4 === 0 ? 'EPA' : 'State',
+      // Force multiple notices onto the same date with identical EnfIdentifier "001".
+      NoticeDate: `05/${String((i % 5) + 1).padStart(2, '0')}/${2022 + Math.floor(i / 20)}`,
+      EnfIdentifier: '001',
+      OfficialFlag: i % 5 === 0 ? 'N' : 'Y',
+    }));
+
+    const collectAll = async (rows: typeof notices) => {
+      stubFacility({
+        Results: {
+          ...DFR_BOEING_110017848105.Results,
+          Notices: { Notice: rows },
+        },
+      });
+      const collected: unknown[] = [];
+      let offset: number | undefined = 0;
+      while (offset !== undefined) {
+        const page = await newService().getFacility('110017848105', createMockContext(), {
+          informalActions: { limit: 17, offset },
+        });
+        expect(page.informalActionsTotal).toBe(60);
+        collected.push(...page.informalActions);
+        offset = page.informalActionsNextOffset;
+      }
+      return collected;
+    };
+
+    const forward = await collectAll(notices);
+    vi.restoreAllMocks();
+    const reversed = await collectAll([...notices].reverse());
+
+    expect(forward).toHaveLength(60);
+    expect(reversed).toEqual(forward);
+
+    // Default page returns newest 25 with nextOffset 25; past-end returns empty with total 60.
+    const defaultPage = await newService().getFacility('110017848105', createMockContext());
+    expect(defaultPage.informalActions).toHaveLength(25);
+    expect(defaultPage.informalActionsTotal).toBe(60);
+    expect(defaultPage.informalActionsNextOffset).toBe(25);
+
+    const pastEnd = await newService().getFacility('110017848105', createMockContext(), {
+      informalActions: { limit: 25, offset: 60 },
+    });
+    expect(pastEnd.informalActions).toEqual([]);
+    expect(pastEnd.informalActionsTotal).toBe(60);
+    expect(pastEnd).not.toHaveProperty('informalActionsNextOffset');
+  });
+});
+
+describe('regression #87: EchoService.searchFacilities short-name brace wrapping', () => {
+  it.each([
+    ['3M', '{3M}'],
+    ['BP', '{BP}'],
+    ['GE', '{GE}'],
+    ['A', '{A}'],
+    ['1', '{1}'],
+  ])('wraps single-word 1–2 char facilityName %s as p_fn=%s', async (facilityName, expected) => {
+    const urls = stubFetch((url) =>
+      endpointOf(url) === 'echo_rest_services.get_facility_info'
+        ? {
+            Results: {
+              ...FACILITY_SEARCH_MN_BRACED_3M.Results,
+              QueryParameters: [
+                { QP: 'output', QV: 'JSON' },
+                { QP: 'p_fn', QV: expected },
+                { QP: 'p_st', QV: 'MN' },
+                { QP: 'responseset', QV: '5' },
+              ],
+            },
+          }
+        : {
+            Results: {
+              Facilities: [{ RegistryID: '110000350509', FacName: `${facilityName} PLANT` }],
+            },
+          },
+    );
+
+    const page = await newService().searchFacilities(
+      { states: ['MN'], facilityName, limit: 5 },
+      createMockContext(),
+    );
+
+    expect(urls).toHaveLength(2);
+    expect(urls[0]!.searchParams.get('p_fn')).toBe(expected);
+    expect(page.totalCount).toBe(165);
+  });
+
+  it.each([
+    'BP Products',
+    'US Steel',
+    'L.L.C.',
+    'U.S.',
+    'A&P',
+    'J B',
+    'GE.',
+    'the',
+    'Limited',
+    '3M & Co',
+  ])('passes multi-word or >=3-char facilityName %s unchanged as p_fn', async (facilityName) => {
+    const urls = stubFetch(() => facilityResponse);
+
+    await newService().searchFacilities(
+      { states: ['MN'], facilityName, limit: 5 },
+      createMockContext(),
+    );
+
+    expect(urls).toHaveLength(1);
+    expect(urls[0]!.searchParams.get('p_fn')).toBe(facilityName);
+  });
+});
+
+describe('regression #97: EchoService sort_by and new facility search columns', () => {
+  it.each([
+    ['total_penalties', '62'],
+    ['tri_on_site_releases', '138'],
+    ['quarters_in_noncompliance', '37'],
+  ] as const)(
+    'searchFacilities with sortBy=%s sends newsort=%s&descending=Y on page 1 and page 2',
+    async (sortBy, columnId) => {
+      const urls = stubFetch((url) =>
+        endpointOf(url) === 'echo_rest_services.get_facility_info'
+          ? FACILITY_SEARCH_LA_NAICS_325
+          : FACILITY_SEARCH_LA_NAICS_325_SORT138_P1,
+      );
+
+      const page1 = await newService().searchFacilities(
+        { states: ['LA'], naics: '325', sortBy, limit: 2, offset: 0 },
+        createMockContext(),
+      );
+      const page2 = await newService().searchFacilities(
+        { states: ['LA'], naics: '325', sortBy, limit: 2, offset: 2 },
+        createMockContext(),
+      );
+
+      // Discovery never sends newsort/descending; get_qid sends both on page 1 and page 2.
+      expect(urls.map(endpointOf)).toEqual([
+        'echo_rest_services.get_facility_info',
+        'echo_rest_services.get_qid',
+        'echo_rest_services.get_facility_info',
+        'echo_rest_services.get_qid',
+      ]);
+      expect(urls[0]!.searchParams.has('newsort')).toBe(false);
+      expect(urls[0]!.searchParams.has('descending')).toBe(false);
+      expect(urls[1]!.searchParams.get('pageno')).toBe('1');
+      expect(urls[1]!.searchParams.get('newsort')).toBe(columnId);
+      expect(urls[1]!.searchParams.get('descending')).toBe('Y');
+      expect(urls[3]!.searchParams.get('pageno')).toBe('2');
+      expect(urls[3]!.searchParams.get('newsort')).toBe(columnId);
+      expect(urls[3]!.searchParams.get('descending')).toBe('Y');
+      expect(page1.totalCount).toBe(702);
+      expect(page2.totalCount).toBe(702);
+    },
+  );
+
+  it('normalizes FacQtrsWithNC and TRIOnSiteReleases, preserving 0 and omitting null', async () => {
+    stubFetch((url) =>
+      endpointOf(url) === 'echo_rest_services.get_facility_info'
+        ? FACILITY_SEARCH_LA_NAICS_325
+        : FACILITY_SEARCH_LA_NAICS_325_SORT138_P1,
+    );
+
+    const page = await newService().searchFacilities(
+      { states: ['LA'], naics: '325', sortBy: 'tri_on_site_releases', limit: 2 },
+      createMockContext(),
+    );
+
+    expect(page.items[0]).toMatchObject({
+      registryId: '110015670521',
+      name: 'BAYER CROPSCIENCE LP - LULING SITE',
+      quartersInNoncompliance: 0,
+      triOnSiteReleasesInLbs: 17792814,
+      triReleasesTransfersInLbs: 17808550,
+    });
+    expect(page.items[1]).toMatchObject({
+      registryId: '110045975771',
+      name: 'PREMIER CHEMICAL TECHNOLOGIES',
+      quartersInNoncompliance: 12,
+    });
+    expect(page.items[1]).not.toHaveProperty('triOnSiteReleasesInLbs');
+    expect(page.items[1]).not.toHaveProperty('triReleasesTransfersInLbs');
+  });
+
+  it('skips discovery inline rows on page 1 when sortBy is set, while preserving 1-request inline behavior when omitted', async () => {
+    const urls = stubFetch((url) =>
+      endpointOf(url) === 'echo_rest_services.get_facility_info'
+        ? FACILITY_SEARCH_SDWA_98108_INLINE
+        : {
+            Results: {
+              QueryID: '301',
+              QueryRows: '1',
+              PageNo: '1',
+              Facilities: [
+                {
+                  RegistryID: '110052458023',
+                  FacName: 'SORTED FROM GET_QID',
+                  FacQtrsWithNC: '4',
+                  TRIOnSiteReleases: '0',
+                },
+              ],
+            },
+          },
+    );
+
+    const unsorted = await newService().searchFacilities(
+      { zipCodes: ['98108'], program: 'SDWA', limit: 3 },
+      createMockContext(),
+    );
+    expect(urls).toHaveLength(1);
+    expect(unsorted.items[0]!.name).toBe('UPS-HERMISTON-TP FOR WELL');
+
+    const sorted = await newService().searchFacilities(
+      { zipCodes: ['98108'], program: 'SDWA', limit: 3, sortBy: 'quarters_in_noncompliance' },
+      createMockContext(),
+    );
+    expect(urls).toHaveLength(3);
+    expect(endpointOf(urls[2]!)).toBe('echo_rest_services.get_qid');
+    expect(urls[2]!.searchParams.get('newsort')).toBe('37');
+    expect(urls[2]!.searchParams.get('descending')).toBe('Y');
+    expect(sorted.items[0]).toMatchObject({
+      name: 'SORTED FROM GET_QID',
+      quartersInNoncompliance: 4,
+      triOnSiteReleasesInLbs: 0,
+    });
+  });
+
+  it('skips get_qid for zero-match and past-the-end calls even when sortBy is set', async () => {
+    const zeroUrls = stubFetch(() => ({
+      Results: { Message: 'Success', QueryID: '779', QueryRows: '0' },
+    }));
+    const zero = await newService().searchFacilities(
+      { states: ['LA'], sortBy: 'total_penalties' },
+      createMockContext(),
+    );
+    expect(zeroUrls).toHaveLength(1);
+    expect(zero).toEqual({ items: [], totalCount: 0 });
+
+    vi.restoreAllMocks();
+    const pastEndUrls = stubFetch(() => FACILITY_SEARCH_LA_NAICS_325);
+    const pastEnd = await newService().searchFacilities(
+      { states: ['LA'], naics: '325', sortBy: 'total_penalties', offset: 800 },
+      createMockContext(),
+    );
+    expect(pastEndUrls).toHaveLength(1);
+    expect(pastEnd).toEqual({ items: [], totalCount: 702 });
+  });
+
+  it('sends newsort and descending=Y on both pages of an unaligned offset, skipping page-1 inline rows', async () => {
+    const rows = BOEING_ROWS.slice(0, 4);
+    const urls = stubFetch((url) => {
+      if (endpointOf(url) === 'echo_rest_services.get_facility_info') {
+        return { Results: { QueryID: '840', QueryRows: '4', Facilities: rows.slice(0, 2) } };
+      }
+      const pageno = Number(url.searchParams.get('pageno'));
+      return { Results: { QueryID: '840', Facilities: rows.slice((pageno - 1) * 2, pageno * 2) } };
+    });
+
+    const page = await newService().searchFacilities(
+      { states: ['LA'], sortBy: 'total_penalties', limit: 2, offset: 1 },
+      createMockContext(),
+    );
+
+    expect(urls.map(endpointOf)).toEqual([
+      'echo_rest_services.get_facility_info',
+      'echo_rest_services.get_qid',
+      'echo_rest_services.get_qid',
+    ]);
+    expect(
+      urls
+        .slice(1)
+        .map((u) => [
+          u.searchParams.get('pageno'),
+          u.searchParams.get('newsort'),
+          u.searchParams.get('descending'),
+        ]),
+    ).toEqual([
+      ['1', '62', 'Y'],
+      ['2', '62', 'Y'],
+    ]);
+    expect(page.items.map((f) => f.registryId)).toEqual(rows.slice(1, 3).map((r) => r.RegistryID));
+    expect(page.nextOffset).toBe(3);
+  });
+
+  it.each([
+    ['federal_penalty', '13'],
+    ['date_filed', '11'],
+  ] as const)(
+    'searchViolations with sortBy=%s sends newsort=%s&descending=Y on page 1 and page 2',
+    async (sortBy, columnId) => {
+      const urls = stubFetch((url) =>
+        endpointOf(url) === 'case_rest_services.get_case_info'
+          ? {
+              Results: {
+                ...CASE_INFO_LA_2020.Results,
+                // Strip recorded QueryParameters so stubFetch echoes p_state alone cleanly.
+                QueryParameters: undefined,
+              },
+            }
+          : CASE_PAGE_LA_2020_SORT13_P1,
+      );
+
+      const page1 = await newService().searchViolations(
+        { states: ['LA'], sortBy, limit: 2, offset: 0 },
+        createMockContext(),
+      );
+      const page2 = await newService().searchViolations(
+        { states: ['LA'], sortBy, limit: 2, offset: 2 },
+        createMockContext(),
+      );
+
+      expect(urls.map(endpointOf)).toEqual([
+        'case_rest_services.get_case_info',
+        'case_rest_services.get_qid',
+        'case_rest_services.get_case_info',
+        'case_rest_services.get_qid',
+      ]);
+      expect(urls[0]!.searchParams.has('newsort')).toBe(false);
+      expect(urls[1]!.searchParams.get('pageno')).toBe('1');
+      expect(urls[1]!.searchParams.get('newsort')).toBe(columnId);
+      expect(urls[1]!.searchParams.get('descending')).toBe('Y');
+      expect(urls[3]!.searchParams.get('pageno')).toBe('2');
+      expect(urls[3]!.searchParams.get('newsort')).toBe(columnId);
+      expect(urls[3]!.searchParams.get('descending')).toBe('Y');
+      expect(page1.items[0]!.caseId).toBe('06-2015-1836');
+      expect(page2.totalCount).toBe(494);
+    },
+  );
+
+  it('searchViolations skips inline discovery rows on page 1 when sortBy is set', async () => {
+    const { QueryParameters: _recordedEcho, ...inline } = CASE_INFO_03_2014_7010_INLINE.Results;
+    const urls = stubFetch((url) =>
+      endpointOf(url) === 'case_rest_services.get_case_info'
+        ? { Results: inline }
+        : CASE_PAGE_LA_2020_SORT13_P1,
+    );
+
+    const page = await newService().searchViolations(
+      { states: ['LA'], sortBy: 'federal_penalty', limit: 2 },
+      createMockContext(),
+    );
+
+    expect(urls.map(endpointOf)).toEqual([
+      'case_rest_services.get_case_info',
+      'case_rest_services.get_qid',
+    ]);
+    expect(urls[1]!.searchParams.get('newsort')).toBe('13');
+    expect(urls[1]!.searchParams.get('descending')).toBe('Y');
+    expect(page.items[0]!.caseId).toBe('06-2015-1836');
+  });
+});
+
+describe('regression #99: EchoService.searchViolations registryId filter', () => {
+  it('sends p_facility_id alone, passes assertFiltersApplied, and returns matched cases', async () => {
+    const urls = stubFetch((url) =>
+      endpointOf(url) === 'case_rest_services.get_case_info'
+        ? CASE_INFO_FACILITY_110000506079
+        : CASE_PAGE_LA_2020_SORT13_P1,
+    );
+
+    const page = await newService().searchViolations(
+      { registryId: '110000506079', limit: 5 },
+      createMockContext(),
+    );
+
+    expect(urls.map(endpointOf)).toEqual([
+      'case_rest_services.get_case_info',
+      'case_rest_services.get_qid',
+    ]);
+    expect(urls[0]!.searchParams.get('p_facility_id')).toBe('110000506079');
+    expect(urls[0]!.searchParams.has('p_state')).toBe(false);
+    expect(page.totalCount).toBe(31);
+    expect(page.nextOffset).toBe(2);
+  });
+
+  it('combines p_facility_id with p_civil_criminal_indicator and returns 0 cleanly without get_qid', async () => {
+    const urls = stubFetch(() => CASE_INFO_FACILITY_110000506079_CR);
+
+    const page = await newService().searchViolations(
+      { registryId: '110000506079', caseType: 'criminal', limit: 5 },
+      createMockContext(),
+    );
+
+    expect(urls).toHaveLength(1);
+    expect(urls[0]!.searchParams.get('p_facility_id')).toBe('110000506079');
+    expect(urls[0]!.searchParams.get('p_civil_criminal_indicator')).toBe('CR');
+    expect(page).toEqual({ items: [], totalCount: 0 });
+  });
+});
+
+describe('issues #88 and #89: EchoService.searchFacilities accent folding and St./Saint rewrite', () => {
+  it.each([
+    ['NFC city Española', { states: ['NM'], city: 'Española' }, 'p_ct', 'Espa_ola'],
+    ['NFD city Espan\u0303ola', { states: ['NM'], city: 'Espan\u0303ola' }, 'p_ct', 'Espa_ola'],
+    ['county Doña Ana', { states: ['NM'], county: 'Doña Ana' }, 'p_co', 'Do_a Ana'],
+    ['facilityName Bayamón', { states: ['PR'], facilityName: 'Bayamón' }, 'p_fn', 'Bayam_n'],
+    ['short accented facilityName ÉA', { states: ['PR'], facilityName: 'ÉA' }, 'p_fn', '{_A}'],
+    ['city St. Paul', { states: ['MN'], city: 'St. Paul' }, 'p_ct', 'ST%PAUL'],
+    ['city St Paul', { states: ['MN'], city: 'St Paul' }, 'p_ct', 'ST%PAUL'],
+    ['county St. Louis', { states: ['MO'], county: 'ST. LOUIS' }, 'p_co', 'ST%LOUIS'],
+    ['accented city St. François', { states: ['MO'], city: 'St. François' }, 'p_ct', 'ST%FRAN_OIS'],
+    ['city Stillwater untouched', { states: ['MN'], city: 'Stillwater' }, 'p_ct', 'Stillwater'],
+    ['city Saint Paul untouched', { states: ['MN'], city: 'Saint Paul' }, 'p_ct', 'Saint Paul'],
+  ])('sends %s as %s=%s and passes assertFiltersApplied', async (_label, params, key, expected) => {
+    const urls = stubFetch(() => ({
+      Results: {
+        QueryID: 'q-accents',
+        QueryRows: '0',
+        QueryParameters: [
+          { QP: 'output', QV: 'JSON' },
+          { QP: 'p_st', QV: params.states[0] },
+          { QP: key, QV: expected },
+          { QP: 'responseset', QV: '25' },
+        ],
+      },
+    }));
+
+    const page = await newService().searchFacilities(params, createMockContext());
+    expect(urls).toHaveLength(1);
+    expect(urls[0]!.searchParams.get(key)).toBe(expected);
+    expect(page.totalCount).toBe(0);
+  });
+
+  it('formatEchoPlaceParam returns bidirectional alternates and leaves non-saint words untouched', () => {
+    expect(formatEchoPlaceParam('St. Paul')).toEqual({
+      value: 'ST%PAUL',
+      rewritten: true,
+      alternate: 'Saint Paul',
+    });
+    expect(formatEchoPlaceParam('St Paul')).toEqual({
+      value: 'ST%PAUL',
+      rewritten: true,
+      alternate: 'Saint Paul',
+    });
+    expect(formatEchoPlaceParam('Saint Paul')).toEqual({
+      value: 'Saint Paul',
+      rewritten: false,
+      alternate: 'St. Paul',
+    });
+    expect(formatEchoPlaceParam('East St. Louis')).toEqual({
+      value: 'EAST ST%LOUIS',
+      rewritten: true,
+      alternate: 'East Saint Louis',
+    });
+    expect(formatEchoPlaceParam('Stillwater')).toEqual({ value: 'Stillwater', rewritten: false });
+    expect(formatEchoPlaceParam('Stanton')).toEqual({ value: 'Stanton', rewritten: false });
+    expect(formatEchoPlaceParam('St.')).toEqual({ value: 'St.', rewritten: false });
+    expect(formatEchoPlaceParam('Saint')).toEqual({ value: 'Saint', rewritten: false });
+  });
+
+  it('runs foldEchoAccents, formatEchoPlaceParam, and formatFacilityNameParam in linear CPU time', () => {
+    expectLinearCpu(foldEchoAccents);
+    expectLinearCpu(formatEchoPlaceParam);
+    expectLinearCpu(formatFacilityNameParam);
+  }, 0);
 });

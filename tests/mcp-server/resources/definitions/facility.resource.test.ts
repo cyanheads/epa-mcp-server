@@ -11,6 +11,8 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { facilityResource } from '@/mcp-server/resources/definitions/facility.resource.js';
 import {
+  DFR_EMPTY_MALFORMED_12345,
+  DFR_FLINT_MI0002310,
   DFR_SDWIS_WA5389080,
   INVALID_ID_110000350509,
 } from '../../../services/echo/echo-fixtures.js';
@@ -39,6 +41,8 @@ const boeingProfile = {
   programCompliance: [],
   inspections: [],
   inspectionsTotal: 0,
+  informalActions: [],
+  informalActionsTotal: 0,
   drinkingWaterViolations: [],
   drinkingWaterViolationsTotal: 0,
   formalActions: [],
@@ -158,10 +162,89 @@ describe('facilityResource', () => {
     expect(result.drinkingWaterViolationsNextOffset).toBe(25);
   });
 
-  it('regression #75: names the default page of each paged list it serves', () => {
+  it('regression #75/#101: names the default page of each paged list it serves', () => {
     expect(facilityResource.description).toContain(
-      'default pages: 25 inspections, 25 drinking-water violations, 10 effluent exceedance series, and 25 RCRA violations',
+      'default pages: 25 inspections, 25 drinking-water violations, 10 effluent exceedance series, 25 RCRA violations, and 25 informal actions',
     );
+  });
+
+  it('regression #90: rejects unknown short numeric ID malformed sentinel as facility_not_found in one request', async () => {
+    const { EchoService } = await vi.importActual<typeof import('@/services/echo/echo-service.js')>(
+      '@/services/echo/echo-service.js',
+    );
+    const echo = new EchoService(
+      { pkg: { name: '@cyanheads/epa-mcp-server', version: '0.0.0-test' } } as AppConfig,
+      {} as StorageService,
+    );
+    mockGetFacility.mockImplementation((id: string, ctx: Context) =>
+      echo.getFacilityReport(id, ctx),
+    );
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(DFR_EMPTY_MALFORMED_12345, { status: 200 }));
+    const params = facilityResource.params!.parse({ registry_id: '12345' });
+
+    const error = await Promise.resolve(facilityResource.handler(params, mockContext())).catch(
+      (e: unknown) => e,
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: 'No facility found for ID "12345".',
+      data: { reason: 'facility_not_found', registryId: '12345' },
+    });
+    const reason = (error as McpError).data?.reason;
+    expect(facilityResource.errors?.find((contract) => contract.reason === reason)).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      recovery:
+        'Verify the ID: find Registry IDs with epa_echo_search_facilities or PWSIDs with epa_water_search_systems, then read this resource again.',
+    });
+  });
+
+  it('regression #101: returns leadAndCopper, sanitarySurveys, and the default page of 25 informal actions', async () => {
+    const { EchoService } = await vi.importActual<typeof import('@/services/echo/echo-service.js')>(
+      '@/services/echo/echo-service.js',
+    );
+    const echo = new EchoService(
+      { pkg: { name: '@cyanheads/epa-mcp-server', version: '0.0.0-test' } } as AppConfig,
+      {} as StorageService,
+    );
+    mockGetFacility.mockImplementation((id: string, ctx: Context) =>
+      echo.getFacilityReport(id, ctx),
+    );
+    const [notice] = DFR_FLINT_MI0002310.Results.Notices.Notice;
+    const dfr = {
+      Results: {
+        ...DFR_FLINT_MI0002310.Results,
+        Notices: {
+          Notice: Array.from({ length: 40 }, (_, i) => ({
+            ...notice,
+            EnfIdentifier: String(1000 + i),
+          })),
+        },
+      },
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+      String(input).includes('get_dfr')
+        ? new Response(JSON.stringify(dfr))
+        : new Response(JSON.stringify({ Results: { Facilities: [] } })),
+    );
+    const params = facilityResource.params!.parse({ registry_id: 'MI0002310' });
+
+    const result = (await facilityResource.handler(params, mockContext())) as {
+      leadAndCopper?: { leadSamples: unknown[] };
+      sanitarySurveys?: unknown[];
+      informalActions: unknown[];
+      informalActionsTotal: number;
+      informalActionsNextOffset?: number;
+    };
+
+    expect(result.leadAndCopper?.leadSamples).toHaveLength(10);
+    expect(result.sanitarySurveys).toHaveLength(2);
+    expect(result.informalActions).toHaveLength(25);
+    expect(result.informalActionsTotal).toBe(40);
+    expect(result.informalActionsNextOffset).toBe(25);
   });
 
   it('names the PWSID input in its description and registry_id parameter', () => {

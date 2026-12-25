@@ -23,31 +23,44 @@ import type {
   EpaCase,
   EpaCaseFacility,
   EpaCaseReport,
+  EpaCivilCaseReport,
+  EpaCriminalCaseReport,
+  EpaCriminalLocation,
   EpaDrinkingWaterViolation,
   EpaEffluentExceedance,
   EpaEnforcementConclusion,
   EpaFacility,
   EpaFacilityProfile,
   EpaHighPriorityViolation,
+  EpaInformalAction,
+  EpaLeadAndCopper,
+  EpaLeadAndCopperSample,
   EpaNaicsCode,
   EpaProgramCompliance,
   EpaProgramId,
   EpaRcraViolation,
+  EpaSanitarySurvey,
+  EpaSanitarySurveyFinding,
   RawEchoCase,
   RawEchoCaseFacility,
   RawEchoCaseInformation,
   RawEchoCaseReportResponse,
   RawEchoCaseResponse,
+  RawEchoCriminalCaseInformation,
+  RawEchoCriminalCaseReportResponse,
   RawEchoDfrCaseAction,
   RawEchoDfrEffluentParameter,
   RawEchoDfrFormalAction,
   RawEchoDfrFullResponse,
   RawEchoDfrHpv,
   RawEchoDfrInspection,
+  RawEchoDfrLeadAndCopperSource,
   RawEchoDfrNaicsCode,
+  RawEchoDfrNotice,
   RawEchoDfrPermit,
   RawEchoDfrQuarterBounds,
   RawEchoDfrRcraViolation,
+  RawEchoDfrSanitarySurvey,
   RawEchoDfrSdwViolation,
   RawEchoDfrTriYear,
   RawEchoFacility,
@@ -84,11 +97,102 @@ const SEARCH_DEADLINE_MS = 58_000;
 /**
  * The facility-search columns normalizeFacility maps, as echo_rest_services.metadata column IDs:
  * FacName, FacStreet, FacCity, FacState, FacZip, RegistryID, FacCounty, FacLat, FacLong, TRIIDs,
- * FacComplianceStatus, FacInspectionCount, FacTotalPenalties, TRIReleasesTransfers, FacFIPSCode,
- * FacDerivedStctyFIPS, AIRFlag, NPDESFlag, SDWISFlag, RCRAFlag. ECHO's default row omits the
- * coordinates, the per-program flags, and the inspection and penalty counts.
+ * FacQtrsWithNC, FacComplianceStatus, FacInspectionCount, FacTotalPenalties, TRIReleasesTransfers,
+ * FacFIPSCode, FacDerivedStctyFIPS, AIRFlag, NPDESFlag, SDWISFlag, RCRAFlag, TRIOnSiteReleases.
+ * ECHO's default row omits the coordinates, the per-program flags, and the inspection and penalty
+ * counts.
  */
-const FACILITY_SEARCH_COLUMNS = '1,2,3,4,5,6,7,19,20,28,38,43,62,70,83,93,100,101,102,103';
+const FACILITY_SEARCH_COLUMNS = '1,2,3,4,5,6,7,19,20,28,37,38,43,62,70,83,93,100,101,102,103,138';
+
+/** Sort columns for facility search (`echo_rest_services.get_qid` `newsort`, descending). */
+export type FacilitySortBy =
+  'total_penalties' | 'tri_on_site_releases' | 'quarters_in_noncompliance';
+
+const FACILITY_SORT_COLUMNS = {
+  total_penalties: '62',
+  tri_on_site_releases: '138',
+  quarters_in_noncompliance: '37',
+} as const satisfies Record<FacilitySortBy, string>;
+
+/** Sort columns for enforcement case search (`case_rest_services.get_qid` `newsort`, descending). */
+export type CaseSortBy = 'federal_penalty' | 'date_filed';
+
+const CASE_SORT_COLUMNS = {
+  federal_penalty: '13',
+  date_filed: '11',
+} as const satisfies Record<CaseSortBy, string>;
+
+/**
+ * Normalize to NFC, collapse repeated whitespace to single spaces, and replace each accented
+ * Latin character (whose NFD form is an ASCII Latin letter + combining mark(s)) with ECHO's
+ * single-character wildcard `_` (e.g. "Española" → "Espa_ola", "Doña Ana" → "Do_a Ana",
+ * "Bayamón" → "Bayam_n"). Non-Latin letters stay intact. Linear in text length.
+ */
+export function foldEchoAccents(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[A-Za-z]\p{Mn}+/gu, '_')
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Separate-word `St.` or `St` before another word (case-insensitive, after single-space collapse). */
+const ECHO_ST_WORD = /(^| )st\.? (?=\S)/i;
+
+/** Separate-word `Saint` before another word (case-insensitive, after single-space collapse). */
+const ECHO_SAINT_WORD = /(^| )saint (?=\S)/i;
+
+/**
+ * Format an ECHO `city` (`p_ct`) or `county` (`p_co`) value:
+ * - Applies NFC + space collapse + Latin accent `_` wildcarding (#88).
+ * - Rewrites a separate-word `St.` / `St` before another word to `ST%` (e.g. "St. Paul" →
+ *   "ST%PAUL", "St. Louis" → "ST%LOUIS", "St. François" → "ST%FRAN_OIS") and returns the
+ *   alternate `"Saint ..."` spelling for the caller's notice (#89).
+ * - Keeps `"Saint ..."` as typed (with accent folding) and returns the alternate `"St. ..."`
+ *   spelling for the caller's notice.
+ * - Leaves words like `"Stillwater"` and `"Stanton"` untouched.
+ * Linear in text length.
+ */
+export function formatEchoPlaceParam(value: string): {
+  value: string;
+  rewritten: boolean;
+  alternate?: string;
+} {
+  const nfc = value.normalize('NFC').replace(/\s+/g, ' ').trim();
+  const stMatch = ECHO_ST_WORD.exec(nfc);
+  if (stMatch) {
+    const lead = stMatch[1] ?? '';
+    const before = nfc.slice(0, stMatch.index);
+    const after = nfc.slice(stMatch.index + stMatch[0].length);
+    const rewritten = `${foldEchoAccents(before)}${lead}ST%${foldEchoAccents(after)}`.toUpperCase();
+    const alternate = `${before}${lead}Saint ${after}`;
+    return { value: rewritten, rewritten: true, alternate };
+  }
+  const saintMatch = ECHO_SAINT_WORD.exec(nfc);
+  if (saintMatch) {
+    const lead = saintMatch[1] ?? '';
+    const before = nfc.slice(0, saintMatch.index);
+    const after = nfc.slice(saintMatch.index + saintMatch[0].length);
+    const alternate = `${before}${lead}St. ${after}`;
+    return { value: foldEchoAccents(nfc), rewritten: false, alternate };
+  }
+  return { value: foldEchoAccents(nfc), rewritten: false };
+}
+
+/**
+ * ECHO ignores a single-word 1–2 character `p_fn` unless wrapped in braces (`{3M}`, `{BP}`).
+ * Checks single-word 1–2 codepoint length on the NFC trimmed input before folding accented Latin
+ * letters to `_`, then wraps in braces when short. Linear in text length.
+ */
+export function formatFacilityNameParam(name: string): string {
+  const nfc = name.normalize('NFC').replace(/\s+/g, ' ').trim();
+  const folded = foldEchoAccents(nfc);
+  if (nfc.length >= 1 && !/\s/.test(nfc) && [...nfc].length <= 2) {
+    return `{${folded}}`;
+  }
+  return folded;
+}
 
 /** Programs a facility search filters on. */
 export type FacilityProgram = 'CAA' | 'CWA' | 'RCRA' | 'TRI' | 'SDWA';
@@ -154,8 +258,7 @@ const SYSTEM_TYPE_CODES = {
  * or a list of PWSIDs.
  */
 export type SdwViolatorScope =
-  | { state: string; systemType?: WaterSystemType }
-  | { pwsids: readonly string[] };
+  { state: string; systemType?: WaterSystemType } | { pwsids: readonly string[] };
 
 /** ECHO's MM/DD/YYYY form of a YYYY-MM-DD date. */
 const toEchoDate = (iso: string): string =>
@@ -219,10 +322,17 @@ export const DRINKING_WATER_VIOLATION_SLICE = { defaultLimit: 25, cap: 3000 } as
 export const EFFLUENT_EXCEEDANCE_SLICE = { defaultLimit: 10 } as const;
 export const RCRA_VIOLATION_SLICE = { defaultLimit: 25 } as const;
 
+/**
+ * Default page and cap of a profile's informal enforcement notices, a local slice of the one
+ * get_dfr response. Sized like INSPECTION_SLICE to keep a full page near 1 MB.
+ */
+export const INFORMAL_ACTION_SLICE = { defaultLimit: 25, cap: 5000 } as const;
+
 /** The slices of the lists a facility profile pages locally. */
 export interface FacilitySlices {
   drinkingWaterViolations: ListSlice;
   effluentExceedances: ListSlice;
+  informalActions: ListSlice;
   inspections: ListSlice;
   rcraViolations: ListSlice;
 }
@@ -230,6 +340,7 @@ export interface FacilitySlices {
 const DEFAULT_FACILITY_SLICES: FacilitySlices = {
   drinkingWaterViolations: { limit: DRINKING_WATER_VIOLATION_SLICE.defaultLimit, offset: 0 },
   effluentExceedances: { limit: EFFLUENT_EXCEEDANCE_SLICE.defaultLimit, offset: 0 },
+  informalActions: { limit: INFORMAL_ACTION_SLICE.defaultLimit, offset: 0 },
   inspections: { limit: INSPECTION_SLICE.defaultLimit, offset: 0 },
   rcraViolations: { limit: RCRA_VIOLATION_SLICE.defaultLimit, offset: 0 },
 };
@@ -249,6 +360,8 @@ interface EchoSearch<Body extends { Results?: RawEchoSearchResults }, Row> {
   qcolumns?: string;
   /** The rows of a discovery or get_qid body; discovery answers some small matches inline. */
   rows: (body: Body) => Row[] | undefined;
+  /** ECHO `get_qid` `newsort` column ID; when set, every page reads from `get_qid` descending. */
+  sortColumn?: string;
 }
 
 /** `T` with every key that may hold undefined made optional and defined-only. */
@@ -277,18 +390,65 @@ function parseEchoNumber(value: string | null | undefined): number | undefined {
 const dateKey = (date: string | null | undefined): string =>
   date ? `${date.slice(6)}${date.slice(0, 2)}${date.slice(3, 5)}` : '';
 
+/** Prefix identifying criminal prosecution summary case IDs ("CR_1270"). */
+const CRIMINAL_CASE_PREFIX = /^CR_/i;
+
+/** Positive integer prosecution summary ID suffix, without leading zeros. */
+const POSITIVE_INTEGER = /^[1-9]\d*$/;
+
+/** Three-letter Oracle month abbreviations in get_crcase_report `DetailDate` ("03-NOV-06"). */
+const ORACLE_MONTHS = new Map<string, string>([
+  ['JAN', '01'],
+  ['FEB', '02'],
+  ['MAR', '03'],
+  ['APR', '04'],
+  ['MAY', '05'],
+  ['JUN', '06'],
+  ['JUL', '07'],
+  ['AUG', '08'],
+  ['SEP', '09'],
+  ['OCT', '10'],
+  ['NOV', '11'],
+  ['DEC', '12'],
+]);
+
+/**
+ * Converts Oracle `DD-MON-YY` dates from get_crcase_report ("03-NOV-06", "08-MAY-86") to
+ * `MM/DD/YYYY`, pivoting two-digit years above the current UTC two-digit year into the prior
+ * century. Non-matching strings are preserved verbatim rather than dropped.
+ */
+function parseCriminalDate(value: string | null | undefined): string | undefined {
+  const text = echoText(value);
+  if (!text) return undefined;
+  const match = /^(\d{2})-([A-Za-z]{3})-(\d{2})$/.exec(text.trim());
+  if (!match) return text;
+  const [, dayText, monthText, yearText] = match;
+  if (!dayText || !monthText || !yearText) return text;
+  const month = ORACLE_MONTHS.get(monthText.toUpperCase());
+  if (!month) return text;
+  const day = Number(dayText);
+  if (day < 1 || day > 31) return text;
+  const yy = Number(yearText);
+  const currentYear = new Date().getUTCFullYear();
+  const currentCentury = Math.floor(currentYear / 100) * 100;
+  const year = yy > currentYear % 100 ? currentCentury - 100 + yy : currentCentury + yy;
+  return `${month}/${dayText}/${year}`;
+}
+
 /**
  * Classifies ECHO's in-band failure: HTTP 200 with `Results.Error.ErrorMessage`, or a top-level
- * `Error.ErrorMessage` from get_case_report. Only an unrecognized message stays a retryable
- * ServiceUnavailable. The queryset-limit message ("Rows Returned would be <n>…") comes from
- * get_facilities, which this service never calls; get_facility_info and get_case_info have no row
- * ceiling.
+ * `Error.ErrorMessage` from get_case_report / get_crcase_report. Only an unrecognized message
+ * stays a retryable ServiceUnavailable. The queryset-limit message ("Rows Returned would be <n>…")
+ * comes from get_facilities, which this service never calls; get_facility_info and get_case_info
+ * have no row ceiling.
  */
 function echoBodyError(message: string): McpError {
   const detail = `ECHO API error: ${message}`;
   if (/^ID .+ is invalid\.$/s.test(message)) return notFound(detail);
-  // get_case_report, for an unknown, blank, or criminal (CR_) case number.
+  // get_case_report, for an unknown or blank civil case number.
   if (/^Case Number or Activity Id .* is invalid\.$/s.test(message)) return notFound(detail);
+  // get_crcase_report, for an unknown or invalid prosecution summary ID.
+  if (/^Prosecution Summary Id .* is invalid\.$/s.test(message)) return notFound(detail);
   if (/^QueryID .+ not found in ECHO\.$/s.test(message)) {
     return serviceUnavailable(detail, { retryable: false });
   }
@@ -296,13 +456,24 @@ function echoBodyError(message: string): McpError {
 }
 
 /**
- * Parses a fully read ECHO body. Malformed JSON is a SerializationError, an McpError withRetry
- * does not retry: the same body would come back. Retries stay for transport and HTTP failures.
+ * ECHO's dfr_rest_services.get_dfr answers unknown 5–7-digit numeric IDs with HTTP 200 and this
+ * trailing-comma JSON body. Whole-body equality after stripping whitespace distinguishes it from
+ * truncated valid reports, which also open with an empty MultipleFRSFacilities object.
  */
-function parseEchoJson(text: string): unknown {
+const DFR_EMPTY_MALFORMED_BODY = '{"Results":{"Message":"Success","MultipleFRSFacilities":{},}}';
+
+/**
+ * Parses a fully read ECHO body. Malformed JSON is a SerializationError, an McpError withRetry
+ * does not retry: the same body would come back. On get_dfr, ECHO's empty MultipleFRSFacilities
+ * trailing-comma sentinel maps to NotFound instead. Retries stay for transport and HTTP failures.
+ */
+function parseEchoJson(text: string, dfrEmptyNotFound = false): unknown {
   try {
     return JSON.parse(text);
   } catch (cause) {
+    if (dfrEmptyNotFound && text.replace(/\s+/g, '') === DFR_EMPTY_MALFORMED_BODY) {
+      throw notFound('ECHO get_dfr returned an empty facility sentinel.', undefined, { cause });
+    }
     throw serializationError('ECHO returned a response that is not JSON.', undefined, { cause });
   }
 }
@@ -319,7 +490,7 @@ function facilityNotFound(registryId: string, cause?: unknown): McpError {
 /** The NotFound `epa_echo_get_case` declares as `case_not_found`. */
 function caseNotFound(caseId: string, cause?: unknown): McpError {
   return notFound(
-    `ECHO has no civil case report for case ID "${caseId}".`,
+    `ECHO has no case report for case ID "${caseId}".`,
     { reason: 'case_not_found', caseId },
     cause === undefined ? undefined : { cause },
   );
@@ -391,12 +562,12 @@ function mergeCaseFacilities(rows: readonly RawEchoCaseFacility[]): EpaCaseFacil
   return [...merged.values()];
 }
 
-/** A case report from one get_case_report body whose CaseInformation names `caseNumber`. */
+/** A civil case report from one get_case_report body whose CaseInformation names `caseNumber`. */
 function normalizeCaseReport(
   caseNumber: string,
   info: RawEchoCaseInformation,
   results: NonNullable<RawEchoCaseReportResponse['Results']>,
-): EpaCaseReport {
+): EpaCivilCaseReport {
   const conclusions = (results.EnforcementConclusions ?? []).map(
     (entry): EpaEnforcementConclusion =>
       compact({
@@ -490,6 +661,51 @@ function normalizeCaseReport(
       compact({ event: echoText(milestone.Event), date: echoText(milestone.ActualDate) }),
     ),
     enforcementConclusions: conclusions,
+  });
+}
+
+/** A criminal case report from one get_crcase_report body. Drops all-null location rows. */
+function normalizeCriminalCaseReport(
+  suffix: string,
+  info: RawEchoCriminalCaseInformation,
+  results: NonNullable<RawEchoCriminalCaseReportResponse['Results']>,
+): EpaCriminalCaseReport {
+  const locations = (results.Locations ?? []).flatMap((loc): EpaCriminalLocation[] => {
+    const mapped = compact({
+      city: echoText(loc.City),
+      county: echoText(loc.County),
+      state: echoText(loc.State),
+      zip: echoText(loc.Zip),
+      epaRegion: echoText(loc.EPARegion),
+      latitude: parseEchoNumber(loc.Latitude),
+      longitude: parseEchoNumber(loc.Longitude),
+    });
+    return Object.keys(mapped).length > 0 ? [mapped] : [];
+  });
+  return compact({
+    caseId: `CR_${echoText(info.CaseIdentifier) ?? suffix}`,
+    caseType: 'Criminal' as const,
+    fiscalYear: parseEchoNumber(info.FiscalYear),
+    statutes: echoText(info.Statutes),
+    citations: echoText(info.Citations),
+    summary: echoText(info.CaseSummary),
+    defendants: (results.CRDefendants ?? []).map((defendant) =>
+      compact({
+        name: echoText(defendant.Name),
+        defendantType: echoText(defendant.DefendantType),
+        district: echoText(defendant.District),
+        state: echoText(defendant.State),
+        docketNumber: echoText(defendant.DocketNumber),
+      }),
+    ),
+    proceedings: (results.CRDetails ?? []).map((detail) =>
+      compact({
+        date: parseCriminalDate(detail.DetailDate),
+        description: echoText(detail.DetailDesc),
+        citations: echoText(detail.DetailCitations),
+      }),
+    ),
+    locations,
   });
 }
 
@@ -764,6 +980,139 @@ function programIds(permits: RawEchoDfrPermit[]): EpaProgramId[] {
   );
 }
 
+/** The 11 SDWA sanitary survey evaluation areas ECHO reports as `<Area>` + `<Area>Desc` pairs. */
+const SANITARY_SURVEY_AREAS = [
+  'DataVerification',
+  'Distribution',
+  'ManagementOperation',
+  'FinishedWaterStorage',
+  'OperatorCompliance',
+  'OtherEvaluation',
+  'Pumps',
+  'Security',
+  'Source',
+  'Financial',
+  'Treatment',
+] as const;
+
+/** Five-year Lead and Copper Rule 90th-percentile tap results; omitted when non-SDWA and empty. */
+function normalizeLeadAndCopper(
+  sources: RawEchoDfrLeadAndCopperSource[],
+  isSdwa: boolean,
+): EpaLeadAndCopper | undefined {
+  if (!isSdwa && sources.length === 0) return undefined;
+  const actionLevel = (
+    combined: string | null | undefined,
+    value: string | null | undefined,
+    units: string | null | undefined,
+  ) =>
+    echoText(combined) ??
+    ([echoText(value), echoText(units)].filter(Boolean).join(' ') || undefined);
+  const leadActionLevel = sources
+    .map((s) => actionLevel(s.PbALE, s.PbALEValue, s.PbALEUnits))
+    .find((v) => v !== undefined);
+  const copperActionLevel = sources
+    .map((s) => actionLevel(s.CuALE, s.CuALEValue, s.CuALEUnits))
+    .find((v) => v !== undefined);
+  const newestPeriodFirst = (a: EpaLeadAndCopperSample, b: EpaLeadAndCopperSample): number =>
+    byText(b.period, a.period) || byText(a.sourceId, b.sourceId);
+  const leadSamples = sources
+    .flatMap((source) =>
+      (source.LeadSamples ?? []).map(
+        (sample): EpaLeadAndCopperSample =>
+          compact({
+            sourceId: echoText(source.SourceID),
+            value: parseEchoNumber(sample.PB90Value),
+            units: echoText(sample.PB90Units),
+            period: echoText(sample.PB90Dates),
+          }),
+      ),
+    )
+    .sort(newestPeriodFirst);
+  const copperSamples = sources
+    .flatMap((source) =>
+      (source.CopperSamples ?? []).map(
+        (sample): EpaLeadAndCopperSample =>
+          compact({
+            sourceId: echoText(source.SourceID),
+            value: parseEchoNumber(sample.CU90Value),
+            units: echoText(sample.CU90Units),
+            period: echoText(sample.CU90Dates),
+          }),
+      ),
+    )
+    .sort(newestPeriodFirst);
+  return compact({ leadActionLevel, copperActionLevel, leadSamples, copperSamples });
+}
+
+/** One SDWA sanitary survey with its populated evaluation area findings. */
+function normalizeSanitarySurvey(raw: RawEchoDfrSanitarySurvey): EpaSanitarySurvey {
+  const findings: EpaSanitarySurveyFinding[] = [];
+  for (const category of SANITARY_SURVEY_AREAS) {
+    const code = echoText(raw[category]);
+    const description = echoText(raw[`${category}Desc`]);
+    if (code !== undefined || description !== undefined) {
+      findings.push(compact({ category, code, description }));
+    }
+  }
+  return {
+    ...compact({
+      sourceId: echoText(raw.SourceID),
+      visitDate: echoText(raw.VisitDate),
+      visitType: echoText(raw.VisitType),
+      agency: echoText(raw.Agency),
+    }),
+    findings,
+  };
+}
+
+/** Newest sanitary survey first, with deterministic content tiebreak. */
+function newestSurveyFirst(a: EpaSanitarySurvey, b: EpaSanitarySurvey): number {
+  return (
+    dateKey(b.visitDate).localeCompare(dateKey(a.visitDate)) ||
+    byText(a.sourceId, b.sourceId) ||
+    byText(a.visitType, b.visitType) ||
+    byText(a.agency, b.agency)
+  );
+}
+
+/**
+ * Fields that order two informal notices sharing a date. EnfIdentifier repeats across rows
+ * (e.g. "001" on RCRA notices), so every content field participates for deterministic paging.
+ */
+const INFORMAL_ACTION_TIEBREAK = [
+  'Statute',
+  'SourceID',
+  'EnfIdentifier',
+  'ActionType',
+  'LeadAgency',
+  'OfficialFlag',
+] as const satisfies ReadonlyArray<keyof RawEchoDfrNotice>;
+
+/** Newest informal notice first, breaking same-day ties deterministically by content. */
+function newestNoticeFirst(a: RawEchoDfrNotice, b: RawEchoDfrNotice): number {
+  const byDate = dateKey(b.NoticeDate).localeCompare(dateKey(a.NoticeDate));
+  if (byDate !== 0) return byDate;
+  for (const key of INFORMAL_ACTION_TIEBREAK) {
+    const [x, y] = [a[key] ?? '', b[key] ?? ''];
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+/** One get_dfr informal enforcement notice as the profile carries it. */
+function normalizeInformalAction(raw: RawEchoDfrNotice): EpaInformalAction {
+  return compact({
+    noticeDate: echoText(raw.NoticeDate),
+    statute: echoText(raw.Statute),
+    sourceId: echoText(raw.SourceID),
+    actionType: echoText(raw.ActionType),
+    leadAgency: echoText(raw.LeadAgency),
+    enforcementId: echoText(raw.EnfIdentifier),
+    official: echoFlag(raw.OfficialFlag),
+  });
+}
+
 /**
  * Normalizes an ECHO facility row, read by the column names FACILITY_SEARCH_COLUMNS requests, to
  * the domain type. Program flags match the `p_med` filters: a TRI facility is one with a TRI ID
@@ -799,6 +1148,8 @@ function normalizeFacility(
     triFacilityIds,
     ...compact({
       triReleasesTransfersInLbs: parseEchoNumber(raw.TRIReleasesTransfers),
+      triOnSiteReleasesInLbs: parseEchoNumber(raw.TRIOnSiteReleases),
+      quartersInNoncompliance: parseEchoNumber(raw.FacQtrsWithNC),
       inspectionCount: parseEchoNumber(raw.FacInspectionCount),
       totalPenaltiesInDollars: parseEchoNumber(raw.FacTotalPenalties),
     }),
@@ -838,6 +1189,7 @@ export class EchoService {
     url: string,
     ctx: Context,
     retry: { maxRetries?: number; deadlineMs: number },
+    options?: { dfrEmptyNotFound?: boolean },
   ): Promise<T> {
     return withRetry(
       async ({ signal }) => {
@@ -854,7 +1206,7 @@ export class EchoService {
             'ECHO API returned HTML instead of JSON — likely rate-limited or unavailable.',
           );
         }
-        const parsed = parseEchoJson(text) as {
+        const parsed = parseEchoJson(text, options?.dfrEmptyNotFound) as {
           Error?: { ErrorMessage?: string };
           Results?: { Error?: { ErrorMessage?: string } };
         };
@@ -896,6 +1248,7 @@ export class EchoService {
       activeOnly?: boolean;
       program?: FacilityProgram;
       hasViolation?: boolean;
+      sortBy?: FacilitySortBy;
       limit?: number;
       offset?: number;
     },
@@ -910,14 +1263,15 @@ export class EchoService {
         endpoint: 'echo_rest_services.get_facility_info',
         label: 'facility search',
         qcolumns: FACILITY_SEARCH_COLUMNS,
+        ...(params.sortBy && { sortColumn: FACILITY_SORT_COLUMNS[params.sortBy] }),
         // buildUrl drops undefined values; latitude/longitude of 0 are valid and sent.
         params: {
           p_zip: params.zipCodes?.join(','),
           p_st: params.states?.join(','),
-          p_ct: params.city,
-          p_co: params.county,
+          p_ct: params.city ? formatEchoPlaceParam(params.city).value : undefined,
+          p_co: params.county ? formatEchoPlaceParam(params.county).value : undefined,
           p_fips: params.countyFips,
-          p_fn: params.facilityName,
+          p_fn: params.facilityName ? formatFacilityNameParam(params.facilityName) : undefined,
           p_ncs: params.naics,
           p_lat: params.latitude,
           p_long: params.longitude,
@@ -978,7 +1332,7 @@ export class EchoService {
     const queryId = data.Results?.QueryID;
     const qidEndpoint = `${search.endpoint.split('.')[0]}.get_qid`;
     const readPage = async (pageno: number): Promise<Row[]> => {
-      if (pageno === 1 && inline.length > 0) return inline;
+      if (pageno === 1 && !search.sortColumn && inline.length > 0) return inline;
       if (!queryId) {
         throw serviceUnavailable(`ECHO ${search.label} returned matches without a query ID.`, {
           totalCount,
@@ -991,6 +1345,7 @@ export class EchoService {
           qid: queryId,
           pageno,
           qcolumns: search.qcolumns,
+          ...(search.sortColumn && { newsort: search.sortColumn, descending: 'Y' }),
         }),
         ctx,
         { deadlineMs: budget.remainingMs() },
@@ -1047,9 +1402,12 @@ export class EchoService {
     const startedAt = Date.now();
     const dfrUrl = this.buildUrl('dfr_rest_services.get_dfr', { output: 'JSON', p_id: registryId });
     ctx.log.debug('ECHO get_dfr', { registryId });
-    const dfr = await this.fetchJson<RawEchoDfrFullResponse>(dfrUrl, ctx, {
-      deadlineMs: FACILITY_DEADLINE_MS,
-    }).catch((error: unknown) => {
+    const dfr = await this.fetchJson<RawEchoDfrFullResponse>(
+      dfrUrl,
+      ctx,
+      { deadlineMs: FACILITY_DEADLINE_MS },
+      { dfrEmptyNotFound: true },
+    ).catch((error: unknown) => {
       throw error instanceof McpError && error.code === JsonRpcErrorCode.NotFound
         ? facilityNotFound(registryId, error)
         : error;
@@ -1190,6 +1548,22 @@ export class EchoService {
       lists.rcraViolations,
     );
 
+    const leadAndCopper = normalizeLeadAndCopper(
+      results.LeadAndCopperRule5Yr?.Sources ?? [],
+      base.programs.sdwa,
+    );
+    const rawSurveys = (results.SanitarySurveys?.Sources ?? []).flatMap(
+      (source) => source.SanitarySurvey ?? [],
+    );
+    const sanitarySurveys =
+      base.programs.sdwa || rawSurveys.length > 0
+        ? rawSurveys.map(normalizeSanitarySurvey).sort(newestSurveyFirst)
+        : undefined;
+    const informalActions = slicePage(
+      [...(results.Notices?.Notice ?? [])].sort(newestNoticeFirst),
+      lists.informalActions,
+    );
+
     const air = base.programs.air ? programSummary('CAA') : undefined;
     const water = base.programs.water ? programSummary('CWA') : undefined;
     const quartersInViolation = parseEchoNumber(statusRow?.FacQtrsWithNC);
@@ -1217,11 +1591,18 @@ export class EchoService {
       ...(inspections.nextOffset !== undefined && {
         inspectionsNextOffset: inspections.nextOffset,
       }),
+      informalActions: informalActions.items.map(normalizeInformalAction),
+      informalActionsTotal: informalActions.totalCount,
+      ...(informalActions.nextOffset !== undefined && {
+        informalActionsNextOffset: informalActions.nextOffset,
+      }),
       drinkingWaterViolations: drinkingWater.items.map(normalizeSdwViolation),
       drinkingWaterViolationsTotal: drinkingWater.totalCount,
       ...(drinkingWater.nextOffset !== undefined && {
         drinkingWaterViolationsNextOffset: drinkingWater.nextOffset,
       }),
+      ...(leadAndCopper && { leadAndCopper }),
+      ...(sanitarySurveys && { sanitarySurveys }),
       formalActions,
       ...(air?.currentStatus && {
         airCompliance: compact({
@@ -1416,10 +1797,12 @@ export class EchoService {
     params: {
       states?: readonly string[];
       zipCodes?: readonly string[];
+      registryId?: string;
       program?: string;
       caseType?: CaseType;
       dateFiledStart?: string;
       dateFiledEnd?: string;
+      sortBy?: CaseSortBy;
       limit?: number;
       offset?: number;
     },
@@ -1446,9 +1829,11 @@ export class EchoService {
       {
         endpoint: 'case_rest_services.get_case_info',
         label: 'case search',
+        ...(params.sortBy && { sortColumn: CASE_SORT_COLUMNS[params.sortBy] }),
         params: {
           p_state: params.states?.join(','),
           p_fac_zip: params.zipCodes?.join(','),
+          p_facility_id: params.registryId,
           p_law: params.program,
           p_civil_criminal_indicator: params.caseType && CASE_TYPE_CODES[params.caseType],
           ...(dated && {
@@ -1467,12 +1852,46 @@ export class EchoService {
   }
 
   /**
-   * One civil enforcement case from case_rest_services.get_case_report: the case, its facilities
-   * (merged by Registry ID), defendants, laws, milestones, pollutants, and enforcement
-   * conclusions. The report rejects criminal case numbers like an unknown one.
+   * One civil or criminal enforcement case report. Criminal `CR_` IDs (case-insensitive) route to
+   * `case_rest_services.get_crcase_report` with the positive integer suffix; civil IDs route to
+   * `case_rest_services.get_case_report`.
    * @throws McpError `NotFound` with reason `case_not_found` when ECHO has no report for the ID.
    */
   async getCase(caseId: string, ctx: Context): Promise<EpaCaseReport> {
+    if (CRIMINAL_CASE_PREFIX.test(caseId)) {
+      const suffix = caseId.slice(3);
+      if (!POSITIVE_INTEGER.test(suffix)) throw caseNotFound(caseId);
+      const url = this.buildUrl('case_rest_services.get_crcase_report', {
+        output: 'JSON',
+        p_id: suffix,
+      });
+      ctx.log.debug('ECHO get_crcase_report', { caseId, suffix });
+      const report = await this.fetchJson<RawEchoCriminalCaseReportResponse>(url, ctx, {
+        deadlineMs: CASE_REPORT_DEADLINE_MS,
+      }).catch((error: unknown) => {
+        throw error instanceof McpError && error.code === JsonRpcErrorCode.NotFound
+          ? caseNotFound(caseId, error)
+          : error;
+      });
+      const results = report.Results;
+      const info = results?.CRCaseInformation;
+      if (!results || !info) throw caseNotFound(caseId);
+      const normalized = normalizeCriminalCaseReport(suffix, info, results);
+      if (
+        !echoText(info.CaseIdentifier) &&
+        normalized.fiscalYear === undefined &&
+        normalized.statutes === undefined &&
+        normalized.citations === undefined &&
+        normalized.summary === undefined &&
+        normalized.defendants.length === 0 &&
+        normalized.proceedings.length === 0 &&
+        normalized.locations.length === 0
+      ) {
+        throw caseNotFound(caseId);
+      }
+      return normalized;
+    }
+
     const url = this.buildUrl('case_rest_services.get_case_report', {
       output: 'JSON',
       p_id: caseId,

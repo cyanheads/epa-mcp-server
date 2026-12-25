@@ -25,14 +25,24 @@ import {
   DRINKING_WATER_VIOLATION_SLICE,
   EFFLUENT_EXCEEDANCE_SLICE,
   getEchoService,
+  INFORMAL_ACTION_SLICE,
   INSPECTION_SLICE,
   RCRA_VIOLATION_SLICE,
 } from '@/services/echo/echo-service.js';
 
+const leadAndCopperSampleSchema = z
+  .object({
+    sourceId: z.string().optional().describe('PWSID'),
+    value: z.number().optional().describe('90th-percentile value'),
+    units: z.string().optional().describe('Units'),
+    period: z.string().optional().describe('YYYY-MM-DD - YYYY-MM-DD'),
+  })
+  .describe('One sample');
+
 export const echoGetFacilityTool = tool('epa_echo_get_facility', {
   title: 'Get EPA Facility Compliance Profile',
   description:
-    "ECHO: Retrieve a full compliance profile for a single EPA-regulated facility by EPA Registry ID or EPA program ID. Returns facility metadata, the NAICS industry codes its programs record, ECHO's facility-level compliance status, a per-statute (CAA, CWA, RCRA, SDWA, and others ECHO tracks) compliance summary, inspections and other compliance monitoring records from the last five years (newest first, paged), five years of formal enforcement actions with penalties, five years of drinking-water violations with contaminant, measure, MCL, status, and enforcement actions (paged), Clean Water Act effluent limit exceedances by pollutant and outfall and RCRA violations (both paged), Clean Air Act High Priority Violations, every program ID linked to the facility, the latest TRI release total, and the facility's TRI facility IDs for epa_tri_get_facility_releases. Use epa_echo_search_facilities to discover Registry IDs; pass a public water system's PWSID from epa_water_search_systems to get its drinking-water violations. For area-level enforcement discovery use epa_echo_search_violations instead.",
+    "ECHO: Retrieve a full compliance profile for a single EPA-regulated facility by EPA Registry ID or EPA program ID. Returns facility metadata, the NAICS industry codes its programs record, ECHO's facility-level compliance status, a per-statute (CAA, CWA, RCRA, SDWA, and others ECHO tracks) compliance summary, inspections and other compliance monitoring records from the last five years (newest first, paged), five years of informal enforcement actions (newest first, paged) and formal enforcement actions with penalties, five years of drinking-water violations with contaminant, measure, MCL, status, and enforcement actions (paged), SDWA five-year 90th-percentile lead and copper sampled-tap results and sanitary surveys, Clean Water Act effluent limit exceedances by pollutant and outfall and RCRA violations (both paged), Clean Air Act High Priority Violations, every program ID linked to the facility, the latest TRI release total, and the facility's TRI facility IDs for epa_tri_get_facility_releases. Use epa_echo_search_facilities to discover Registry IDs; pass a public water system's PWSID from epa_water_search_systems to get its drinking-water violations, lead and copper results, and sanitary surveys. Formal actions here cover ECHO's five-year window; for a facility's full enforcement case history (or area-level discovery), pass its registryId to epa_echo_search_violations.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -62,6 +72,17 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
       nextOffsetField: 'inspectionsNextOffset',
     }),
     inspections_offset: offsetSchema('inspections', 'inspectionsNextOffset'),
+    informal_actions_limit: limitSchema({
+      cap: INFORMAL_ACTION_SLICE.cap,
+      defaultLimit: INFORMAL_ACTION_SLICE.defaultLimit,
+      noun: 'informal enforcement actions',
+      offsetParam: 'informal_actions_offset',
+      nextOffsetField: 'informalActionsNextOffset',
+    }),
+    informal_actions_offset: offsetSchema(
+      'informal enforcement actions',
+      'informalActionsNextOffset',
+    ),
     effluent_exceedances_limit: wholeListLimitSchema({
       defaultLimit: EFFLUENT_EXCEEDANCE_SLICE.defaultLimit,
       noun: 'effluent exceedance series',
@@ -199,6 +220,31 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
       .number()
       .optional()
       .describe('Next inspections_offset; absent on the last page'),
+    informalActions: z
+      .array(
+        z
+          .object({
+            noticeDate: z.string().optional().describe('MM/DD/YYYY'),
+            statute: z.string().optional().describe('Statute'),
+            sourceId: z.string().optional().describe('Program ID'),
+            actionType: z.string().optional().describe('Action type'),
+            leadAgency: z.string().optional().describe('Lead agency'),
+            enforcementId: z.string().optional().describe('ECHO ID'),
+            official: z
+              .boolean()
+              .optional()
+              .describe('Counts in programCompliance[].informalActions'),
+          })
+          .describe('One notice'),
+      )
+      .describe(
+        '5-yr informal notices, newest first; only official: true counts in programCompliance[].informalActions',
+      ),
+    informalActionsTotal: z.number().describe('Across every page'),
+    informalActionsNextOffset: z
+      .number()
+      .optional()
+      .describe('Next informal_actions_offset; absent on last page'),
     drinkingWaterViolations: z
       .array(
         z
@@ -256,6 +302,45 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
       .number()
       .optional()
       .describe('Next drinking_water_violations_offset; absent on the last page'),
+    leadAndCopper: z
+      .object({
+        leadActionLevel: z.string().optional().describe('Lead action level, with units'),
+        copperActionLevel: z.string().optional().describe('Copper action level, with units'),
+        leadSamples: z
+          .array(leadAndCopperSampleSchema)
+          .describe('Lead 90th-percentile tap samples, newest first'),
+        copperSamples: z
+          .array(leadAndCopperSampleSchema)
+          .describe('Copper 90th-percentile tap samples, newest first'),
+      })
+      .optional()
+      .describe(
+        '5-yr SDWA 90th-percentile sampled-tap lead/copper (system-wide, not one home); absent if non-SDWA',
+      ),
+    sanitarySurveys: z
+      .array(
+        z
+          .object({
+            sourceId: z.string().optional().describe('PWSID'),
+            visitDate: z.string().optional().describe('MM/DD/YYYY'),
+            visitType: z.string().optional().describe('Survey type'),
+            agency: z.string().optional().describe('Conducting agency'),
+            findings: z
+              .array(
+                z
+                  .object({
+                    category: z.string().describe('Area name'),
+                    code: z.string().optional().describe('Finding code'),
+                    description: z.string().optional().describe('Finding text'),
+                  })
+                  .describe('One area'),
+              )
+              .describe('Evaluated area findings'),
+          })
+          .describe('One survey'),
+      )
+      .optional()
+      .describe('SDWA sanitary surveys, newest first; absent if non-SDWA'),
     formalActions: z
       .array(
         z
@@ -276,7 +361,9 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
           })
           .describe('One formal action'),
       )
-      .describe('5-year window, newest first'),
+      .describe(
+        '5-year window, newest first; pass registryId to epa_echo_search_violations for full case history',
+      ),
     airCompliance: z
       .object({
         programId: z
@@ -414,7 +501,7 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
       .boolean()
       .optional()
       .describe(
-        'True when inspections, drinkingWaterViolations, effluentExceedances, or rcraViolations has more pages; absent otherwise.',
+        'True when inspections, informalActions, drinkingWaterViolations, effluentExceedances, or rcraViolations has more pages; absent otherwise.',
       ),
     limitNotice: pagingEnrichment.limitNotice,
   },
@@ -447,7 +534,13 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
       tool: 'epa_echo_get_facility',
       param: 'inspections_limit',
     });
-    const limitNotice = [violations.notice, inspections.notice].filter(Boolean).join(' ');
+    const informalActions = clampLimit(input.informal_actions_limit, INFORMAL_ACTION_SLICE.cap, {
+      tool: 'epa_echo_get_facility',
+      param: 'informal_actions_limit',
+    });
+    const limitNotice = [violations.notice, inspections.notice, informalActions.notice]
+      .filter(Boolean)
+      .join(' ');
     if (limitNotice) ctx.enrich({ limitNotice });
 
     const profile = await getEchoService().getFacility(input.registry_id, ctx, {
@@ -455,6 +548,7 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
         limit: violations.limit,
         offset: input.drinking_water_violations_offset,
       },
+      informalActions: { limit: informalActions.limit, offset: input.informal_actions_offset },
       inspections: { limit: inspections.limit, offset: input.inspections_offset },
       effluentExceedances: {
         limit: input.effluent_exceedances_limit,
@@ -464,6 +558,7 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
     });
     if (
       profile.drinkingWaterViolationsNextOffset !== undefined ||
+      profile.informalActionsNextOffset !== undefined ||
       profile.inspectionsNextOffset !== undefined ||
       profile.effluentExceedancesNextOffset !== undefined ||
       profile.rcraViolationsNextOffset !== undefined
@@ -474,6 +569,7 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
     ctx.log.info('epa_echo_get_facility completed', {
       registryId: profile.registryId,
       inspections: profile.inspections.length,
+      informalActions: profile.informalActions.length,
       drinkingWaterViolations: profile.drinkingWaterViolations.length,
       effluentExceedances: profile.effluentExceedances.length,
       rcraViolations: profile.rcraViolations.length,
@@ -574,6 +670,31 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
       }
     }
 
+    if (result.informalActionsTotal > 0) {
+      const shown = pageLabel(
+        result.informalActions.length,
+        result.informalActionsTotal,
+        result.informalActionsNextOffset,
+      );
+      lines.push(`\n### Informal Enforcement Actions (${shown})`);
+      if (result.informalActionsNextOffset !== undefined) {
+        lines.push(nextOffsetLine(result.informalActionsNextOffset, 'informal_actions_offset'));
+      }
+      for (const ia of result.informalActions) {
+        const parts = [
+          ia.noticeDate,
+          [ia.statute, ia.sourceId].filter(Boolean).join(' '),
+          ia.actionType,
+          ia.leadAgency && `${ia.leadAgency} lead`,
+          ia.enforcementId && `ID ${ia.enforcementId}`,
+          ia.official !== undefined && (ia.official ? 'official' : 'unofficial'),
+        ]
+          .filter(Boolean)
+          .join(' — ');
+        lines.push(`- ${escapeMarkdownInline(parts || 'Informal action (no detail)')}`);
+      }
+    }
+
     const violations = result.drinkingWaterViolations;
     const violationsTotal = result.drinkingWaterViolationsTotal;
     if (result.programs.sdwa || violationsTotal > 0) {
@@ -617,6 +738,43 @@ export const echoGetFacilityTool = tool('epa_echo_get_facility', {
             .filter(Boolean)
             .join(' — ');
           lines.push(`  - Enforcement: ${escapeMarkdownInline(detail || 'no detail')}`);
+        }
+      }
+    }
+
+    if (result.leadAndCopper) {
+      const lc = result.leadAndCopper;
+      lines.push('\n### Lead and Copper (90th Percentile Sampled-Tap)');
+      const actionLevels = [
+        lc.leadActionLevel && `Lead ${lc.leadActionLevel}`,
+        lc.copperActionLevel && `Copper ${lc.copperActionLevel}`,
+      ].filter(Boolean);
+      if (actionLevels.length > 0) {
+        lines.push(`**Action Levels:** ${escapeMarkdownInline(actionLevels.join('; '))}`);
+      }
+      const formatSample = (s: z.infer<typeof leadAndCopperSampleSchema>) => {
+        const reading =
+          s.value !== undefined ? [String(s.value), s.units].filter(Boolean).join(' ') : s.units;
+        const parts = [s.period, s.sourceId, reading].filter(Boolean).join(' — ');
+        return `- ${escapeMarkdownInline(parts || 'Sample (no detail)')}`;
+      };
+      lines.push(`**Lead Samples (${lc.leadSamples.length})**`);
+      for (const s of lc.leadSamples) lines.push(formatSample(s));
+      lines.push(`**Copper Samples (${lc.copperSamples.length})**`);
+      for (const s of lc.copperSamples) lines.push(formatSample(s));
+    }
+
+    if (result.sanitarySurveys) {
+      lines.push(`\n### Sanitary Surveys (${result.sanitarySurveys.length})`);
+      for (const survey of result.sanitarySurveys) {
+        const header = [survey.visitDate, survey.sourceId, survey.visitType, survey.agency]
+          .filter(Boolean)
+          .join(' — ');
+        lines.push(`- ${escapeMarkdownInline(header || 'Sanitary survey (no detail)')}`);
+        for (const f of survey.findings) {
+          const finding = [f.code, f.description].filter(Boolean).join(' — ');
+          const text = finding ? `${f.category}: ${finding}` : f.category;
+          lines.push(`  - ${escapeMarkdownInline(text)}`);
         }
       }
     }

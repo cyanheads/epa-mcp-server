@@ -3466,6 +3466,295 @@ export const CASE_REPORT_INVALID = {
   Error: { ErrorMessage: 'Case Number or Activity Id 99-9999-9999 is invalid.' },
 };
 
+/** `case_rest_services.get_crcase_report?p_id=1270` (2026-12-25) — WA MARPOL case, 2 defendants, 3 proceedings, 1 location. */
+export const CRCASE_REPORT_1270 = {
+  Results: {
+    Message: 'Success',
+    CRCaseInformation: {
+      CaseIdentifier: '1270',
+      FiscalYear: '2007',
+      Statutes: 'MARPOL Protocol - Prevention of Pollution from Ships',
+      Citations: '33 U.S.C. 1908(a)',
+      CaseSummary:
+        "The Motor Vessel, Irika, was a 623 foot long Panamanian flagged, ocean-going bulk carrier, operated by Irika Maritime, a Greek shipping company.  An inspection revealed that the ship's Oil Record Book (ORB) was falsified in order to conceal illegal discharges of oily sludge directly into the ocean.  The discharge was caused by a flexible hose being used to bypass pollution prevention equipment.",
+    },
+    CRDefendants: [
+      {
+        Name: 'Ilias Ntais',
+        DefendantType: 'Principal Defendant',
+        District: 'W.D.',
+        State: 'WA',
+        DocketNumber: 'CR06-5661RBL',
+      },
+      {
+        Name: 'Irika Maritime SA',
+        DefendantType: 'Defendant',
+        District: 'W.D.',
+        State: 'WA',
+        DocketNumber: 'CR06-5661RBL',
+      },
+    ],
+    CRDetails: [
+      {
+        DetailDate: '03-NOV-06',
+        DetailDesc:
+          'The defendants were charged in an Information with one count each of violating MARPOL {33 U.S.C. 1908(a)}.  They pled guilty to the charges.',
+        DetailCitations: '33 U.S.C. 1908(a)',
+      },
+      {
+        DetailDate: '12-DEC-06',
+        DetailDesc:
+          'Ntais was sentenced to pay a $100 special assessment fee and a $2,500 federal fine.',
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '23-JAN-07',
+        DetailDesc:
+          'The company was sentenced to 48 months probation, ordered to pay a $400 special assessment fee; $500,000 in federal fines and a $250,000 community service fine - $125,000 deposited into the Columbia River Estuarine Coastal Fund and $125,000 desposited into the Puget Sound Marine Conservation Fund.',
+        DetailCitations: null,
+      },
+    ],
+    Locations: [
+      {
+        City: null,
+        State: 'WA',
+        County: null,
+        Zip: null,
+        EPARegion: '10',
+        Latitude: '45.6435',
+        Longitude: '-122.7023',
+      },
+    ],
+  },
+};
+
+/** `case_rest_services.get_crcase_report?p_id=200` (2026-12-25) — null Statutes, empty defendants, 1986 dates, all-null location. */
+export const CRCASE_REPORT_200 = {
+  Results: {
+    Message: 'Success',
+    CRCaseInformation: {
+      CaseIdentifier: '200',
+      FiscalYear: '1986',
+      Statutes: null,
+      Citations: '33 U.S.C. 1344, 33 U.S.C. 1346, 33 U.S.C. 1319(c)(1)(A), 18 U.S.C. 1001',
+      CaseSummary:
+        'Dredged spoils were allegedly discharged into Lake Washington Ship Canal, and Army Corps of Engineers investigator falsely informed that large dredging pump was used not to dredge but for removal of silt cloud.  **See related case summary in FY88**',
+    },
+    CRDefendants: [],
+    CRDetails: [
+      {
+        DetailDate: '08-MAY-86',
+        DetailDesc:
+          '57-count indictment filed charging Individual #1 and the company each with one count false statements [18 U.S.C. 1001] and 56 counts willfully and negligently discharging pollutants without permit in violation of Clean Water Act,  301(a), 309(c)(1) and 404 [33 U.S.C. 1311(a), 1319(c)(1) and 1344].',
+        DetailCitations: '33 U.S.C. 1346, 33 U.S.C. 1319(c)(1)(A), 18 U.S.C. 1001, 33 U.S.C. 1344',
+      },
+      {
+        DetailDate: '01-AUG-86',
+        DetailDesc:
+          "The defendants' motion to dismiss false statement count was granted based on  Exculpatory No  doctrine.",
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '07-AUG-86',
+        DetailDesc:
+          'After four days of trial, court ordered judgment of acquittal on all remaining counts for each defendant.',
+        DetailCitations: null,
+      },
+    ],
+    Locations: [
+      {
+        City: null,
+        State: null,
+        County: null,
+        Zip: null,
+        EPARegion: null,
+        Latitude: null,
+        Longitude: null,
+      },
+    ],
+  },
+};
+
+/** `case_rest_services.get_crcase_report?p_id=1053` (2026-12-25) — null Citations, 1999→2000 proceedings. */
+export const CRCASE_REPORT_1053 = {
+  Results: {
+    Message: 'Success',
+    CRCaseInformation: {
+      CaseIdentifier: '1053',
+      FiscalYear: '2000',
+      Statutes: 'Clean Water Act',
+      Citations: null,
+      CaseSummary:
+        "In the spring of 1998, the defendants conspired to submit a bid on behalf of WTSO and two false bids from dummy corporations to the Avoyelles Parish Sheriff's Office.  The bids were submitted in an attempt to secure a contract to work on the parish prison's wastewater treatment systems.  Darnell St. Romain conducted the day-to-day operations of the closely held company.  Julie St. Romain was in charge of the company's fiances and acted as the Baton Rouge office administrator.  Marc McCulley was the general manager of WTSO and was scheduled to be replaced a month after the forgeries were submitted.",
+    },
+    CRDefendants: [
+      {
+        Name: 'Darnell P. St. Romain',
+        DefendantType: 'Principal Defendant',
+        District: 'M.D.',
+        State: 'LA',
+        DocketNumber: '12-99-208 SEC V',
+      },
+      {
+        Name: 'Marc C. McCulley',
+        DefendantType: 'Defendant',
+        District: 'M.D.',
+        State: 'LA',
+        DocketNumber: '12-99-208 SEC V',
+      },
+      {
+        Name: 'Julie D. St. Romain',
+        DefendantType: 'Defendant',
+        District: 'M.D.',
+        State: 'LA',
+        DocketNumber: '12-99-208 SEC V',
+      },
+      {
+        Name: 'WTSO',
+        DefendantType: 'Defendant',
+        District: 'M.D.',
+        State: 'LA',
+        DocketNumber: '12-99-208 SEC V',
+      },
+    ],
+    CRDetails: [
+      {
+        DetailDate: '09-DEC-99',
+        DetailDesc:
+          'The defendants were all indicted on five counts of violating state environmental statutes.',
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '14-JUL-00',
+        DetailDesc:
+          "The defendants pled guilty to two counts of violating state statutes.  The St. Romains and McCulley were all sentenced to 12 months probation, ordered to perform 25 hours of community service and pay a $300 state fine.  WTSO was sentenced to 36 months probation, ordered to pay $2,000 in restitution, $1,000 going to the Southern Environmental Enforcement Network (SEEN) and the other $1,000 going to the EPST Baton Rouge District Attorney's office for the cost of prosecution.  WTSO was also sentenced to pay a $10,000 federal fine.",
+        DetailCitations: null,
+      },
+    ],
+    Locations: [
+      {
+        City: null,
+        State: 'LA',
+        County: null,
+        Zip: null,
+        EPARegion: '06',
+        Latitude: '30.2751',
+        Longitude: '-91.0715',
+      },
+    ],
+  },
+};
+
+/** `case_rest_services.get_crcase_report?p_id=1105` (2026-12-25) — 2 locations (LA, MS), dates crossing 1998→2001. */
+export const CRCASE_REPORT_1105 = {
+  Results: {
+    Message: 'Success',
+    CRCaseInformation: {
+      CaseIdentifier: '1105',
+      FiscalYear: '2000',
+      Statutes: 'Resource Conservation and Recovery Act, Clean Water Act',
+      Citations:
+        '33 U.S.C. 1311(a), 42 U.S.C. 6928(e), 18 U.S.C. 1001, 42 U.S.C. 7413(c)(2)(B), 18 U.S.C. 371',
+      CaseSummary:
+        'The defendants, between April 1995 and May 1996, engaged in a conspiracy to violate numerous environmental statutes and made false statements to the Mississippi Department of Environmental Quality.  The conspiracy was the unpermitted discharge of benzene and other pollutants into the Mississippi River and Hatcher Bayou south of Vicksburg and the release of benzene into the air.  In sufficient quantities, benzene is acutely toxic and is a cause of cancer.',
+    },
+    CRDefendants: [
+      {
+        Name: 'Donald A. Mullins, Sr.',
+        DefendantType: 'Principal Defendant',
+        District: 'S.D.',
+        State: 'MS',
+        DocketNumber: '5:98CR15BrN-001',
+      },
+      {
+        Name: 'Barrett Refining Corp.',
+        DefendantType: 'Defendant',
+        District: 'S.D.',
+        State: 'MS',
+        DocketNumber: '5:99CR11BrS-001',
+      },
+      {
+        Name: 'John R. Cooke',
+        DefendantType: 'Defendant',
+        District: 'W.D.',
+        State: 'LA',
+        DocketNumber: '99-50089-01',
+      },
+      {
+        Name: 'M & S Petroleum, Inc.',
+        DefendantType: 'Defendant',
+        District: 'S.D.',
+        State: 'MS',
+        DocketNumber: '5:98CR15BrN-001',
+      },
+    ],
+    CRDetails: [
+      {
+        DetailDate: '27-AUG-98',
+        DetailDesc:
+          'Mullins, Cooke and M&S Petroleum were each indicted on numerous felony counts of violating the CWA {33 U.S.C. 1319(c)(2)(A) - knowingly violates}; RCRA {42 U.S.C. 6928(d)(2)(A) - knowingly treats, stores or disposes of a hazardous waste ... without a permit}; CAA {42 U.S.C. 7413(c)(2)(B) - knowingly fails to notify and (c)(1) - knowingly violates} and violations of 18 U.S.C. 371 {conspiracy} and 18 U.S.C. 1001 {making false statements}.',
+        DetailCitations:
+          '18 U.S.C. 371, 42 U.S.C. 7413(c)(2)(B), 18 U.S.C. 1001, 33 U.S.C. 1311(a), 42 U.S.C. 6928(e)',
+      },
+      {
+        DetailDate: '22-FEB-99',
+        DetailDesc:
+          'M&S Petroleum pled guilty to one felony count charge conspiracy.  Mullins pled guilty to one felony count charge for making false statements.',
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '23-FEB-99',
+        DetailDesc:
+          'A superceding 10 count felony indictment was returned against Cooke, charging conspiracy, RCRA violations, CWA violations and making false material statements.',
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '08-JUL-99',
+        DetailDesc:
+          'After a two week jury trial, Cooke was found guilty of all 10 felonies listed in the indictment.',
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '25-OCT-99',
+        DetailDesc:
+          'Cooke was sentenced to 29 months incarceration, 36 months supervised probation, ordered to pay a $1,000 special assessment fee and a $5,000 fine.  Cooke appealed his conviction and sentencing.Mullins was sentenced to 36 months supervised release, ordered to serve 150 hours of community service and pay a special assessment fee of $50. M & S Petroleum was sentenced to 60 months supervised probation, ordered to pay a $200 special assessment fee and $25,000 in restitution.Barrett Refining waived indictment, entered a plea of guilty and was sentenced to 36 months supervised probation, a $200 special assessment fee and a $25,000 fine.',
+        DetailCitations: null,
+      },
+      {
+        DetailDate: '01-MAR-01',
+        DetailDesc:
+          "The U.S. Fifth Circuit Court of Appeals affirmed John R. Cooke's criminal conviction and sentencing.",
+        DetailCitations: null,
+      },
+    ],
+    Locations: [
+      {
+        City: null,
+        State: 'LA',
+        County: null,
+        Zip: null,
+        EPARegion: '06',
+        Latitude: '32.35244',
+        Longitude: '-90.8777',
+      },
+      {
+        City: null,
+        State: 'MS',
+        County: null,
+        Zip: null,
+        EPARegion: '04',
+        Latitude: '32.35244',
+        Longitude: '-90.8777',
+      },
+    ],
+  },
+};
+
+/** `case_rest_services.get_crcase_report?p_id=999999` (2026-12-25) — HTTP 200, top-level Error and no Results. */
+export const CRCASE_REPORT_INVALID_999999 = {
+  Error: { ErrorMessage: 'Prosecution Summary Id 999999 is invalid.' },
+};
+
 /** `sdw_rest_services.get_qid?qid=161&pageno=1` — the three rows, cut to the columns qcolumns=2,57 returns. */
 export const SDW_PAGE_ZIP_59901_CURRENT = {
   Results: {
@@ -3847,3 +4136,986 @@ export const DFR_PERMITS_110008170237 = [
     ExpDate: '03/04/2023',
   },
 ];
+
+/**
+ * Verbatim `dfr_rest_services.get_dfr?p_id=12345` raw body captured 2026-12-25: ECHO answers
+ * unknown 5-, 6-, and 7-digit numeric IDs with HTTP 200 and this trailing-comma JSON sentinel.
+ */
+export const DFR_EMPTY_MALFORMED_12345 =
+  '{\n"Results":{\n"Message":"Success",\n"MultipleFRSFacilities":{\n}\n,\n}\n}';
+
+/** Truncated valid report opening — also starts with an empty MultipleFRSFacilities object. */
+export const DFR_TRUNCATED_EMPTY_MULTIPLE_FRS =
+  '{"Results":{"Message":"Success","MultipleFRSFacilities":{}';
+
+/**
+ * `dfr_rest_services.get_dfr?p_id=MI0002310` (City of Flint, MI) captured 2026-12-25, trimmed to
+ * Permits, EnforcementComplianceSummaries, LeadAndCopperRule5Yr, SanitarySurveys, and Notices.
+ */
+export const DFR_FLINT_MI0002310 = {
+  Results: {
+    Message: 'Success',
+    RegistryID: '110013122281',
+    Permits: [
+      {
+        EPASystem: 'FRS',
+        Statute: '',
+        SourceID: '110013122281',
+        FacilityName: 'FLINT, CITY OF-CEDAR ST RESERVOIR DISINFECTION',
+        FacilityStreet: '1101 S SAGINAW ST',
+        FacilityCity: 'FLINT',
+        FacilityState: 'MI',
+        FacilityZip: '48502',
+        FacilityCountyName: 'Genesee County',
+        FacilityFipsCode: '26049',
+        FacilityStatus: null,
+        Universe: '',
+        ExpDate: null,
+        Latitude: '43.01073',
+        Longitude: '-83.686',
+      },
+      {
+        EPASystem: 'SDWIS',
+        Statute: 'SDWA',
+        SourceID: 'MI0002310',
+        FacilityName: 'FLINT, CITY OF',
+        FacilityStreet: null,
+        FacilityCity: null,
+        FacilityState: 'MI',
+        FacilityZip: null,
+        FacilityCountyName: null,
+        FacilityFipsCode: null,
+        FacilityStatus: 'Active',
+        Universe:
+          'OWNER:  Local government, PRIMARY SERVICE AREA DESCRIPTION:  Residential Area, SOURCE: Surface water purchased, TYPE:  Community water system',
+        ExpDate: null,
+        Latitude: null,
+        Longitude: null,
+      },
+    ],
+    EnforcementComplianceSummaries: {
+      ProgramDates: [
+        {
+          Program: 'SDWA',
+          StartDate3Yr: '07/01/2023',
+          StartDate5Yr: '07/01/2021',
+          EndDate: '06/30/2026',
+        },
+      ],
+      Summaries: [
+        {
+          Statute: 'SDWA',
+          Inspections: null,
+          LastInspection: null,
+          CurrentStatus: 'No Violation Identified',
+          QtrsInNC: '2',
+          QtrsInSNC: '0',
+          InformalActions: '3',
+          FormalActions: null,
+          Cases: null,
+          TotalPenalties: null,
+          TotalCasePenalties: null,
+        },
+      ],
+    },
+    LeadAndCopperRule5Yr: {
+      Sources: [
+        {
+          SourceID: 'MI0002310',
+          PbSampleDates:
+            '2021-07-01 - 2021-12-31;2022-01-01 - 2022-06-30;2022-07-01 - 2022-12-31;2023-01-01 - 2023-06-30;2023-07-01 - 2023-12-31;2024-01-01 - 2024-06-30;2024-07-01 - 2024-12-31;2025-01-01 - 2025-06-30;2025-07-01 - 2025-12-31;2026-01-01 - 2026-06-30;',
+          CuSampleDates: null,
+          LeadSamples: [
+            {
+              PB90: '.003 mg/L',
+              PB90Value: '.003',
+              PB90Units: 'mg/L',
+              PB90Dates: '2026-01-01 - 2026-06-30',
+            },
+            {
+              PB90: '.006 mg/L',
+              PB90Value: '.006',
+              PB90Units: 'mg/L',
+              PB90Dates: '2025-07-01 - 2025-12-31',
+            },
+            {
+              PB90: '.003 mg/L',
+              PB90Value: '.003',
+              PB90Units: 'mg/L',
+              PB90Dates: '2025-01-01 - 2025-06-30',
+            },
+            {
+              PB90: '.003 mg/L',
+              PB90Value: '.003',
+              PB90Units: 'mg/L',
+              PB90Dates: '2024-07-01 - 2024-12-31',
+            },
+            {
+              PB90: '.001 mg/L',
+              PB90Value: '.001',
+              PB90Units: 'mg/L',
+              PB90Dates: '2024-01-01 - 2024-06-30',
+            },
+            {
+              PB90: '.01 mg/L',
+              PB90Value: '.01',
+              PB90Units: 'mg/L',
+              PB90Dates: '2023-07-01 - 2023-12-31',
+            },
+            {
+              PB90: '.008 mg/L',
+              PB90Value: '.008',
+              PB90Units: 'mg/L',
+              PB90Dates: '2023-01-01 - 2023-06-30',
+            },
+            {
+              PB90: '.009 mg/L',
+              PB90Value: '.009',
+              PB90Units: 'mg/L',
+              PB90Dates: '2022-07-01 - 2022-12-31',
+            },
+            {
+              PB90: '.01 mg/L',
+              PB90Value: '.01',
+              PB90Units: 'mg/L',
+              PB90Dates: '2022-01-01 - 2022-06-30',
+            },
+            {
+              PB90: '.007 mg/L',
+              PB90Value: '.007',
+              PB90Units: 'mg/L',
+              PB90Dates: '2021-07-01 - 2021-12-31',
+            },
+          ],
+          iPB90: '10',
+          CopperSamples: [],
+          iCU90: '0',
+          PbALE: '0.015 mg/L',
+          PbALEValue: '0.015',
+          PbALEUnits: 'mg/L',
+          CuALE: '1.3 mg/L',
+          CuALEValue: '1.3',
+          CuALEUnits: 'mg/L',
+          RuleCode350Viol: '1',
+          LeadCopperRuleHealthBasedViol: '1',
+          PbViol: '0',
+          CuViol: '0',
+          LeadAndCopperViol: '1',
+        },
+      ],
+    },
+    SanitarySurveys: {
+      Sources: [
+        {
+          SanitarySurvey: [
+            {
+              SourceID: 'MI0002310',
+              VisitDate: '01/21/2026',
+              VisitType: 'Sanitary Survey, Complete',
+              Agency: 'State',
+              DataVerification: 'N',
+              Distribution: 'S',
+              ManagementOperation: 'M',
+              FinishedWaterStorage: 'N',
+              OperatorCompliance: 'N',
+              OtherEvaluation: 'M',
+              Pumps: 'M',
+              Security: 'R',
+              Source: 'M',
+              Financial: 'S',
+              Treatment: 'M',
+              DataVerificationDesc: 'No deficiencies or recommendations.',
+              DistributionDesc: 'Significant deficiencies.',
+              ManagementOperationDesc: 'Minor deficiencies.',
+              FinishedWaterStorageDesc: 'No deficiencies or recommendations.',
+              OperatorComplianceDesc: 'No deficiencies or recommendations.',
+              OtherEvaluationDesc: 'Minor deficiencies.',
+              PumpsDesc: 'Minor deficiencies.',
+              SecurityDesc: 'Recommendations made.',
+              SourceDesc: 'Minor deficiencies.',
+              FinancialDesc: 'Significant deficiencies.',
+              TreatmentDesc: 'Minor deficiencies.',
+            },
+            {
+              SourceID: 'MI0002310',
+              VisitDate: '11/06/2023',
+              VisitType: 'Sanitary Survey, Complete',
+              Agency: 'State Administrative Region',
+              DataVerification: 'N',
+              Distribution: 'S',
+              ManagementOperation: 'S',
+              FinishedWaterStorage: 'M',
+              OperatorCompliance: 'N',
+              OtherEvaluation: 'R',
+              Pumps: 'M',
+              Security: 'R',
+              Source: 'N',
+              Financial: 'S',
+              Treatment: 'M',
+              DataVerificationDesc: 'No deficiencies or recommendations.',
+              DistributionDesc: 'Significant deficiencies.',
+              ManagementOperationDesc: 'Significant deficiencies.',
+              FinishedWaterStorageDesc: 'Minor deficiencies.',
+              OperatorComplianceDesc: 'No deficiencies or recommendations.',
+              OtherEvaluationDesc: 'Recommendations made.',
+              PumpsDesc: 'Minor deficiencies.',
+              SecurityDesc: 'Recommendations made.',
+              SourceDesc: 'No deficiencies or recommendations.',
+              FinancialDesc: 'Significant deficiencies.',
+              TreatmentDesc: 'Minor deficiencies.',
+            },
+          ],
+        },
+      ],
+    },
+    Notices: {
+      ProgramDates: [{ Program: 'SDWA', StartDate: '07/01/2021', EndDate: '06/30/2026' }],
+      Notice: [
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'MI0002310',
+          ActionType: 'State Violation/Reminder Notice',
+          LeadAgency: 'State',
+          NoticeDate: '11/16/2024',
+          EnfIdentifier: '750',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'MI0002310',
+          ActionType: 'State Public Notification requested',
+          LeadAgency: 'State',
+          NoticeDate: '10/17/2024',
+          EnfIdentifier: '752',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'MI0002310',
+          ActionType: 'State Violation/Reminder Notice',
+          LeadAgency: 'State',
+          NoticeDate: '10/17/2024',
+          EnfIdentifier: '751',
+          OfficialFlag: 'Y',
+        },
+      ],
+    },
+  },
+};
+
+/**
+ * `dfr_rest_services.get_dfr?p_id=110007182360` (also answered for short numeric ID `38047`,
+ * Phillips 66 Sweeny Refinery) captured 2026-12-25: 6 lead samples (incl. 0 mg/L), 1 copper
+ * exceedance (1.7026 mg/L), 2 sanitary surveys, and 14 notices (7 CWA OfficialFlag N, 2 RCRA Y,
+ * 5 SDWA Y).
+ */
+export const DFR_PHILLIPS66_110007182360 = {
+  Results: {
+    Message: 'Success',
+    RegistryID: '110007182360',
+    Permits: [
+      {
+        EPASystem: 'FRS',
+        Statute: '',
+        SourceID: '110007182360',
+        FacilityName: 'PHILLIPS 66 CO - SWEENY REFINERY',
+        FacilityStreet: '8189 OLD FM 524',
+        FacilityCity: 'OLD OCEAN',
+        FacilityState: 'TX',
+        FacilityZip: '77463',
+        FacilityCountyName: 'Brazoria County',
+        FacilityFipsCode: '48039',
+        FacilityStatus: null,
+        Universe: '',
+        ExpDate: null,
+        Latitude: '29.075556',
+        Longitude: '-95.744722',
+      },
+      {
+        EPASystem: 'ICIS',
+        Statute: '',
+        SourceID: '38047',
+        FacilityStatus: null,
+        Universe: '',
+        ExpDate: null,
+      },
+      {
+        EPASystem: 'ICIS-NPDES',
+        Statute: 'CWA',
+        SourceID: 'TX0007536',
+        FacilityStatus: 'Effective',
+        Universe: 'Major',
+        ExpDate: null,
+      },
+      {
+        EPASystem: 'RCRAInfo',
+        Statute: 'RCRA',
+        SourceID: 'TXD048210645',
+        FacilityStatus: 'Active (HPA  )',
+        Universe: 'LQG, Legacy TSDF',
+        ExpDate: null,
+      },
+      {
+        EPASystem: 'SDWIS',
+        Statute: 'SDWA',
+        SourceID: 'TX0200237',
+        FacilityStatus: 'Active',
+        Universe:
+          'OWNER:  Private, PRIMARY SERVICE AREA DESCRIPTION:  Industrial/Agricultural, SOURCE: Ground water, TYPE:  Non-Transient non-community system',
+        ExpDate: null,
+      },
+    ],
+    EnforcementComplianceSummaries: {
+      Summaries: [
+        {
+          Statute: 'CWA',
+          CurrentStatus: 'No Violation Identified',
+          InformalActions: null,
+        },
+        {
+          Statute: 'RCRA',
+          CurrentStatus: 'Violation',
+          InformalActions: '2',
+        },
+        {
+          Statute: 'SDWA',
+          CurrentStatus: 'No Violation Identified',
+          InformalActions: '5',
+        },
+      ],
+    },
+    LeadAndCopperRule5Yr: {
+      Sources: [
+        {
+          SourceID: 'TX0200237',
+          PbSampleDates:
+            '2020-01-01 - 2022-12-31;2023-01-01 - 2025-12-31;2024-01-01 - 2024-12-31;2025-01-01 - 2025-06-30;2025-07-01 - 2025-12-31;2026-01-01 - 2026-06-30;',
+          CuSampleDates: '2025-01-01 - 2025-06-30;',
+          LeadSamples: [
+            {
+              PB90: '.001 mg/L',
+              PB90Value: '.001',
+              PB90Units: 'mg/L',
+              PB90Dates: '2026-01-01 - 2026-06-30',
+            },
+            {
+              PB90: '.0012 mg/L',
+              PB90Value: '.0012',
+              PB90Units: 'mg/L',
+              PB90Dates: '2025-07-01 - 2025-12-31',
+            },
+            {
+              PB90: '.0009 mg/L',
+              PB90Value: '.0009',
+              PB90Units: 'mg/L',
+              PB90Dates: '2025-01-01 - 2025-06-30',
+            },
+            {
+              PB90: '0 mg/L',
+              PB90Value: '0',
+              PB90Units: 'mg/L',
+              PB90Dates: '2024-01-01 - 2024-12-31',
+            },
+            {
+              PB90: '.00046 mg/L',
+              PB90Value: '.00046',
+              PB90Units: 'mg/L',
+              PB90Dates: '2023-01-01 - 2025-12-31',
+            },
+            {
+              PB90: '.000951 mg/L',
+              PB90Value: '.000951',
+              PB90Units: 'mg/L',
+              PB90Dates: '2020-01-01 - 2022-12-31',
+            },
+          ],
+          iPB90: '6',
+          CopperSamples: [
+            {
+              CU90: '1.7026 mg/L',
+              CU90Value: '1.7026',
+              CU90Units: 'mg/L',
+              CU90Dates: '2025-01-01 - 2025-06-30',
+            },
+          ],
+          iCU90: '1',
+          PbALE: '0.015 mg/L',
+          PbALEValue: '0.015',
+          PbALEUnits: 'mg/L',
+          CuALE: '1.3 mg/L',
+          CuALEValue: '1.3',
+          CuALEUnits: 'mg/L',
+          RuleCode350Viol: null,
+          LeadCopperRuleHealthBasedViol: null,
+          PbViol: null,
+          CuViol: null,
+          LeadAndCopperViol: null,
+        },
+      ],
+    },
+    SanitarySurveys: {
+      Sources: [
+        {
+          SanitarySurvey: [
+            {
+              SourceID: 'TX0200237',
+              VisitDate: '12/10/2025',
+              VisitType: 'Sanitary Survey, Complete',
+              Agency: 'State',
+              DataVerification: 'N',
+              Distribution: 'N',
+              ManagementOperation: 'N',
+              FinishedWaterStorage: 'N',
+              OperatorCompliance: 'N',
+              OtherEvaluation: 'Z',
+              Pumps: 'N',
+              Security: 'N',
+              Source: 'N',
+              Financial: 'N',
+              Treatment: 'N',
+              DataVerificationDesc: 'No deficiencies or recommendations.',
+              DistributionDesc: 'No deficiencies or recommendations.',
+              ManagementOperationDesc: 'No deficiencies or recommendations.',
+              FinishedWaterStorageDesc: 'No deficiencies or recommendations.',
+              OperatorComplianceDesc: 'No deficiencies or recommendations.',
+              OtherEvaluationDesc: 'Not Applicable',
+              PumpsDesc: 'No deficiencies or recommendations.',
+              SecurityDesc: 'No deficiencies or recommendations.',
+              SourceDesc: 'No deficiencies or recommendations.',
+              FinancialDesc: 'No deficiencies or recommendations.',
+              TreatmentDesc: 'No deficiencies or recommendations.',
+            },
+            {
+              SourceID: 'TX0200237',
+              VisitDate: '07/01/2021',
+              VisitType: 'Sanitary Survey, Complete',
+              Agency: 'State',
+              DataVerification: 'N',
+              Distribution: 'N',
+              ManagementOperation: 'N',
+              FinishedWaterStorage: 'N',
+              OperatorCompliance: 'N',
+              OtherEvaluation: 'Z',
+              Pumps: 'N',
+              Security: 'N',
+              Source: 'N',
+              Financial: 'N',
+              Treatment: 'N',
+              DataVerificationDesc: 'No deficiencies or recommendations.',
+              DistributionDesc: 'No deficiencies or recommendations.',
+              ManagementOperationDesc: 'No deficiencies or recommendations.',
+              FinishedWaterStorageDesc: 'No deficiencies or recommendations.',
+              OperatorComplianceDesc: 'No deficiencies or recommendations.',
+              OtherEvaluationDesc: 'Not Applicable',
+              PumpsDesc: 'No deficiencies or recommendations.',
+              SecurityDesc: 'No deficiencies or recommendations.',
+              SourceDesc: 'No deficiencies or recommendations.',
+              FinancialDesc: 'No deficiencies or recommendations.',
+              TreatmentDesc: 'No deficiencies or recommendations.',
+            },
+          ],
+        },
+      ],
+    },
+    Notices: {
+      ProgramDates: [
+        { Program: 'CWA', StartDate: '12/19/2021', EndDate: '09/30/2026' },
+        { Program: 'RCRA', StartDate: '12/19/2021', EndDate: '12/31/2026' },
+        { Program: 'SDWA', StartDate: '07/01/2021', EndDate: '06/30/2026' },
+      ],
+      Notice: [
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - No Further Action',
+          LeadAgency: 'State',
+          NoticeDate: '10/13/2025',
+          EnfIdentifier: 'TX-200282107',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - Phone Call/ EMAIL',
+          LeadAgency: 'State',
+          NoticeDate: '04/29/2024',
+          EnfIdentifier: 'TX-200251792',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - Phone Call/ EMAIL',
+          LeadAgency: 'State',
+          NoticeDate: '04/11/2024',
+          EnfIdentifier: 'TX-200249325',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - Phone Call/ EMAIL',
+          LeadAgency: 'State',
+          NoticeDate: '01/11/2024',
+          EnfIdentifier: 'TX-200235674',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - Phone Call/ EMAIL',
+          LeadAgency: 'State',
+          NoticeDate: '11/09/2022',
+          EnfIdentifier: 'TX-200217535',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - Phone Call/ EMAIL',
+          LeadAgency: 'State',
+          NoticeDate: '06/28/2022',
+          EnfIdentifier: 'TX-200212745',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'CWA',
+          EPASystem: 'ICIS-NPDES',
+          SourceID: 'TX0007536',
+          ActionType: 'Base Program - Phone Call/ EMAIL',
+          LeadAgency: 'State',
+          NoticeDate: '05/02/2022',
+          EnfIdentifier: 'TX-200210483',
+          OfficialFlag: 'N',
+        },
+        {
+          Statute: 'RCRA',
+          EPASystem: 'RCRAInfo',
+          SourceID: 'TXD048210645',
+          ActionType: 'WRITTEN INFORMAL',
+          LeadAgency: 'State',
+          NoticeDate: '08/28/2024',
+          EnfIdentifier: '11',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'RCRA',
+          EPASystem: 'RCRAInfo',
+          SourceID: 'TXD048210645',
+          ActionType: 'WRITTEN INFORMAL',
+          LeadAgency: 'State',
+          NoticeDate: '08/28/2024',
+          EnfIdentifier: '12',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'TX0200237',
+          ActionType: 'State Violation/Reminder Notice',
+          LeadAgency: 'State',
+          NoticeDate: '09/03/2025',
+          EnfIdentifier: '1129',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'TX0200237',
+          ActionType: 'State Public Notification requested',
+          LeadAgency: 'State',
+          NoticeDate: '09/03/2025',
+          EnfIdentifier: '1130',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'TX0200237',
+          ActionType: 'State Public Notification received',
+          LeadAgency: 'State',
+          NoticeDate: '04/11/2023',
+          EnfIdentifier: '1127',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'TX0200237',
+          ActionType: 'State Public Notification requested',
+          LeadAgency: 'State',
+          NoticeDate: '04/06/2023',
+          EnfIdentifier: '1126',
+          OfficialFlag: 'Y',
+        },
+        {
+          Statute: 'SDWA',
+          EPASystem: 'SDWIS',
+          SourceID: 'TX0200237',
+          ActionType: 'State Violation/Reminder Notice',
+          LeadAgency: 'State',
+          NoticeDate: '04/06/2023',
+          EnfIdentifier: '1125',
+          OfficialFlag: 'Y',
+        },
+      ],
+    },
+  },
+};
+
+/**
+ * `LeadAndCopperRule5Yr`, `SanitarySurveys`, and `Notices` from `get_dfr?p_id=110017848105`
+ * (Boeing Plant 2, non-SDWA) captured 2026-12-25: 11 official notices (8 CAA, 3 RCRA with
+ * repeating EnfIdentifier "001").
+ */
+export const DFR_BOEING_NOTICES_110017848105 = {
+  LeadAndCopperRule5Yr: {},
+  SanitarySurveys: {},
+  Notices: {
+    ProgramDates: [
+      { Program: 'CAA', StartDate: '12/19/2021', EndDate: '12/31/2026' },
+      { Program: 'RCRA', StartDate: '12/19/2021', EndDate: '12/31/2026' },
+    ],
+    Notice: [
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '09/22/2026',
+        EnfIdentifier: 'WAPSCAI000000000000002022',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '01/09/2026',
+        EnfIdentifier: 'WAPSCAI000000000000001888',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '08/19/2025',
+        EnfIdentifier: 'WAPSCAI000000000000001802',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '03/23/2023',
+        EnfIdentifier: 'WAPSCAI000000000000001311',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '12/05/2022',
+        EnfIdentifier: 'WAPSCAI000000000000001231',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '05/24/2022',
+        EnfIdentifier: 'WAPSCAI000000000000001151',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '05/24/2022',
+        EnfIdentifier: 'WAPSCAI000000000000001152',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'CAA',
+        EPASystem: 'ICIS-Air',
+        SourceID: 'WAPSC0005303321147',
+        ActionType: 'Notice of Violation',
+        LeadAgency: 'Local',
+        NoticeDate: '04/19/2022',
+        EnfIdentifier: 'WAPSCAI000000000000001150',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'RCRA',
+        EPASystem: 'RCRAInfo',
+        SourceID: 'WAD009256819',
+        ActionType: 'WRITTEN INFORMAL',
+        LeadAgency: 'State',
+        NoticeDate: '04/29/2025',
+        EnfIdentifier: '001',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'RCRA',
+        EPASystem: 'RCRAInfo',
+        SourceID: 'WAD980982037',
+        ActionType: 'WRITTEN INFORMAL',
+        LeadAgency: 'State',
+        NoticeDate: '06/15/2023',
+        EnfIdentifier: '001',
+        OfficialFlag: 'Y',
+      },
+      {
+        Statute: 'RCRA',
+        EPASystem: 'RCRAInfo',
+        SourceID: 'WAD980982037',
+        ActionType: 'WRITTEN INFORMAL',
+        LeadAgency: 'EPA',
+        NoticeDate: '01/17/2023',
+        EnfIdentifier: '001',
+        OfficialFlag: 'Y',
+      },
+    ],
+  },
+};
+
+/**
+ * `echo_rest_services.get_facility_info?p_st=MN&p_fn={3M}&responseset=5`, captured 2026-12-25 (#87)
+ * — 165 matches; ECHO echoes `p_fn` as `{3M}` in QueryParameters.
+ */
+export const FACILITY_SEARCH_MN_BRACED_3M = {
+  Results: {
+    Message: 'Success',
+    QueryID: '152',
+    QueryRows: '165',
+    QueryParameters: [
+      { QP: 'output', QV: 'JSON' },
+      { QP: 'p_fn', QV: '{3M}' },
+      { QP: 'p_st', QV: 'MN' },
+      { QP: 'responseset', QV: '5' },
+    ],
+  },
+};
+
+/**
+ * `echo_rest_services.get_facility_info?p_st=LA&p_ncs=325&responseset=5&qcolumns=...`,
+ * captured 2026-12-25 (#97) — 702 facilities with qcolumns including 37 and 138.
+ */
+export const FACILITY_SEARCH_LA_NAICS_325 = {
+  Results: {
+    Message: 'Success',
+    QueryID: '840',
+    QueryRows: '702',
+    QueryParameters: [
+      { QP: 'output', QV: 'JSON' },
+      { QP: 'p_st', QV: 'LA' },
+      { QP: 'p_ncs', QV: '325' },
+      { QP: 'responseset', QV: '5' },
+      { QP: 'qcolumns', QV: '1,2,3,4,5,6,7,19,20,28,37,38,43,62,70,83,93,100,101,102,103,138' },
+    ],
+  },
+};
+
+/**
+ * `echo_rest_services.get_qid?qid=840&pageno=1&newsort=138&descending=Y&qcolumns=...`,
+ * captured 2026-12-25 (#97) — top TRI on-site releases in LA NAICS 325, trimmed to rows exercising
+ * zero noncompliance (`"0"`) and null TRI releases (`null`) alongside positive values.
+ */
+export const FACILITY_SEARCH_LA_NAICS_325_SORT138_P1 = {
+  Results: {
+    Message: 'Working',
+    QueryRows: '702',
+    QueryID: '840',
+    PageNo: '1',
+    Facilities: [
+      {
+        FacName: 'BAYER CROPSCIENCE LP - LULING SITE',
+        FacStreet: '12501 RIVER RD',
+        FacCity: 'LULING',
+        FacState: 'LA',
+        FacZip: '70070',
+        RegistryID: '110015670521',
+        FacCounty: 'ST. CHARLES',
+        FacLat: '29.92444',
+        FacLong: '-90.352217',
+        TRIIDs: '70070MNSNTRIVER',
+        FacQtrsWithNC: '0',
+        FacComplianceStatus: 'No Violation Identified',
+        FacInspectionCount: '6',
+        FacTotalPenalties: '$300',
+        TRIReleasesTransfers: '17808550',
+        FacFIPSCode: '22089',
+        FacDerivedStctyFIPS: '22089',
+        AIRFlag: 'Y',
+        NPDESFlag: 'Y',
+        SDWISFlag: 'N',
+        RCRAFlag: 'Y',
+        TRIOnSiteReleases: '17792814',
+      },
+      {
+        FacName: 'PREMIER CHEMICAL TECHNOLOGIES',
+        FacStreet: '109 RIDONA DRIVE',
+        FacCity: 'LAFAYETTE',
+        FacState: 'LA',
+        FacZip: '70508',
+        RegistryID: '110045975771',
+        FacCounty: 'LAFAYETTE',
+        FacLat: '30.16711',
+        FacLong: '-91.994',
+        TRIIDs: null,
+        FacQtrsWithNC: '12',
+        FacComplianceStatus: 'Significant Violation',
+        FacInspectionCount: '1',
+        FacTotalPenalties: '$0',
+        TRIReleasesTransfers: null,
+        FacFIPSCode: '22055',
+        FacDerivedStctyFIPS: '22055',
+        AIRFlag: 'N',
+        NPDESFlag: 'N',
+        SDWISFlag: 'N',
+        RCRAFlag: 'Y',
+        TRIOnSiteReleases: null,
+      },
+    ],
+  },
+};
+
+/**
+ * `case_rest_services.get_case_info?p_state=LA&p_from_date=01/01/2020&...`, captured 2026-12-25
+ * (#97) — 494 cases.
+ */
+export const CASE_INFO_LA_2020 = {
+  Results: {
+    Message: 'Success',
+    QueryID: '804',
+    QueryRows: '494',
+    QueryParameters: [
+      { QP: 'output', QV: 'JSON' },
+      { QP: 'p_milestone', QV: 'CMF,CPOA' },
+      { QP: 'p_from_date', QV: '01/01/2020' },
+      { QP: 'p_to_date', QV: '12/25/2026' },
+      { QP: 'p_name_type', QV: 'ANY' },
+      { QP: 'p_state', QV: 'LA' },
+      { QP: 'responseset', QV: '5' },
+      { QP: 'mapset', QV: '2000' },
+    ],
+  },
+};
+
+/**
+ * `case_rest_services.get_qid?qid=804&pageno=1&newsort=13&descending=Y`, captured 2026-12-25 (#97)
+ * — top 2 Louisiana cases by federal penalty.
+ */
+export const CASE_PAGE_LA_2020_SORT13_P1 = {
+  Results: {
+    Message: 'Working',
+    QueryRows: '494',
+    QueryID: '804',
+    PageNo: '1',
+    Cases: [
+      {
+        CaseNumber: '06-2015-1836',
+        CaseName: 'Churchill Downs Louisiana Horseracing Co., LLC',
+        CaseCategoryCode: 'JDC',
+        CaseCategoryDesc: 'Judicial',
+        CaseStatusCode: 'CLS',
+        CaseStatusDesc: 'Closed',
+        PrimaryLaw: 'CWA',
+        PrimarySection: '301/402',
+        DateFiled: '09/29/2020',
+        SettlementDate: '10/05/2021',
+        FedPenalty: '$2,790,000.00',
+        SEPCost: '$0.00',
+        TotalCompActionAmt: '$0.00',
+        CivilCriminalIndicator: 'CI',
+        DateClosed: '08/06/2026',
+        EnfOutcome: 'Final Order With Penalty',
+        CostRecovery: '$0.00',
+        Lead: 'EPA',
+        StateLocPenaltyAmt: '$0.00',
+      },
+      {
+        CaseNumber: '06-2014-3400',
+        CaseName: 'Union Carbide Corp/Dow Chemical-4 Sites-CAA Consent Decree (HQ Lead)-2021',
+        CaseCategoryCode: 'JDC',
+        CaseCategoryDesc: 'Judicial',
+        CaseStatusCode: 'FOE',
+        CaseStatusDesc: 'Final Order Entered',
+        PrimaryLaw: 'CAA',
+        PrimarySection: '111',
+        DateFiled: '01/19/2021',
+        SettlementDate: '06/10/2021',
+        FedPenalty: '$2,325,000.00',
+        SEPCost: '$0.00',
+        TotalCompActionAmt: '$294,000,000.00',
+        CivilCriminalIndicator: 'CI',
+        DateClosed: null,
+        EnfOutcome: 'Final Order With Penalty',
+        CostRecovery: '$0.00',
+        Lead: 'EPA',
+        StateLocPenaltyAmt: '$675,000.00',
+      },
+    ],
+  },
+};
+
+/**
+ * `case_rest_services.get_case_info?p_facility_id=110000506079&responseset=5`, captured
+ * 2026-12-25 (#99) — 31 civil cases for EQUISTAR CHEMICALS.
+ */
+export const CASE_INFO_FACILITY_110000506079 = {
+  Results: {
+    Message: 'Success',
+    QueryID: '580',
+    QueryRows: '31',
+    QueryParameters: [
+      { QP: 'output', QV: 'JSON' },
+      { QP: 'p_name_type', QV: 'ANY' },
+      { QP: 'p_facility_id', QV: '110000506079' },
+      { QP: 'responseset', QV: '5' },
+      { QP: 'mapset', QV: '2000' },
+    ],
+  },
+};
+
+/**
+ * `case_rest_services.get_case_info?p_facility_id=110000506079&p_civil_criminal_indicator=CR`,
+ * captured 2026-12-25 (#99) — 0 matches because criminal cases carry no facility ID.
+ */
+export const CASE_INFO_FACILITY_110000506079_CR = {
+  Results: {
+    Message: 'Success',
+    QueryID: '584',
+    QueryRows: '0',
+    QueryParameters: [
+      { QP: 'output', QV: 'JSON' },
+      { QP: 'p_name_type', QV: 'ANY' },
+      { QP: 'p_facility_id', QV: '110000506079' },
+      { QP: 'p_civil_criminal_indicator', QV: 'CR' },
+      { QP: 'responseset', QV: '5' },
+      { QP: 'mapset', QV: '2000' },
+    ],
+    Cases: [],
+  },
+};

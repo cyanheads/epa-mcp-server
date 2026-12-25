@@ -1,6 +1,5 @@
 /**
- * @fileoverview Tool for retrieving one civil enforcement case and the facilities, defendants,
- * and settlements behind it.
+ * @fileoverview Tool for retrieving one civil or criminal enforcement case report.
  * @module mcp-server/tools/definitions/echo-get-case.tool
  */
 
@@ -18,9 +17,6 @@ import {
 import { getEchoService } from '@/services/echo/echo-service.js';
 import { slicePage } from '@/services/page.js';
 
-/** ECHO's criminal case numbers ("CR_1270"); its civil case report rejects them. */
-const CRIMINAL_CASE_NUMBER = /^CR_/i;
-
 /** "named in complaint" / "not named in complaint"; nothing when ECHO leaves the flag unset. */
 const namedIn = (flag: boolean | undefined, document: string): string | undefined =>
   flag === undefined ? undefined : `${flag ? 'named' : 'not named'} in ${document}`;
@@ -36,7 +32,7 @@ function moneyLine(fields: Array<[label: string, amount: number | undefined]>): 
 export const echoGetCaseTool = tool('epa_echo_get_case', {
   title: 'Get EPA Enforcement Case',
   description:
-    "ECHO: Retrieve one civil enforcement case by case number, with the facilities, defendants, and settlements behind it. Returns the case's category, enforcement type, status, lead agency, relief sought, outcome, court and DOJ docket numbers, summary, and penalty, cost-recovery, compliance-action, and SEP totals; the laws and sections cited; the facilities the case names, one per EPA Registry ID, with address, NAICS and SIC codes, and the program IDs the case links (pass a registryId to epa_echo_get_facility for its compliance profile); defendants; pollutants; milestones; and the enforcement conclusions (orders, consent decrees, or other settlements), each with its facilities, dates, penalties and costs, complying actions, pollutant reductions, and Supplemental Environmental Projects. Facilities and enforcement conclusions come a page at a time and everything else whole on every page; each call re-reads the whole case report, so one call with a larger limit costs less than several pages. Take the case number from epa_echo_search_violations or from a formal action's caseId in epa_echo_get_facility. Civil cases only: a criminal CR_ case number fails before any request.",
+    "ECHO: Retrieve one civil or criminal enforcement case by case number. Civil reports return category, enforcement type, status, lead agency, relief sought, outcome, court and DOJ docket numbers, summary, penalty/cost-recovery/compliance-action/SEP totals, laws and sections cited, facilities (one per EPA Registry ID, with address, NAICS/SIC codes, and linked program IDs; pass registryId to epa_echo_get_facility), defendants, pollutants, milestones, and enforcement conclusions (orders, consent decrees, settlements, with complying actions, pollutant reductions, and SEPs). Facilities and enforcement conclusions come a page at a time; each call re-reads the whole report, so one larger limit costs less than several pages. Criminal (CR_) reports return fiscal year, statutes, U.S.C. citations, summary, defendants, chronological proceedings[] (a charge is not a conviction; proceedings[] states each outcome), and locations[], with no facilities or enforcement conclusions (paging inputs are ignored). Take the case number from epa_echo_search_violations or from a formal action's caseId in epa_echo_get_facility.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -45,7 +41,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
       .trim()
       .min(1)
       .describe(
-        'Civil enforcement case number: a caseId from epa_echo_search_violations (e.g. "03-2014-7010", "WA-100446") or a formal action\'s caseId from epa_echo_get_facility (e.g. "WAPSCAF000000000000000416"). Criminal case numbers ("CR_1270") are rejected.',
+        'Civil or criminal enforcement case number: a caseId from epa_echo_search_violations (e.g. "03-2014-7010", "WA-100446", "CR_1270") or a formal action\'s caseId from epa_echo_get_facility (e.g. "WAPSCAF000000000000000416").',
       ),
     facilities_limit: wholeListLimitSchema({
       defaultLimit: 25,
@@ -68,6 +64,10 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
 
   output: z.object({
     caseId: z.string().describe('Case number'),
+    caseType: z.literal('Criminal').optional().describe('"Criminal" on criminal reports'),
+    fiscalYear: z.number().optional().describe('Federal fiscal year (criminal)'),
+    statutes: z.string().optional().describe('Statutes cited (criminal)'),
+    citations: z.string().optional().describe('U.S.C. citations (criminal)'),
     caseName: z.string().optional().describe('Absent when ECHO records none'),
     caseCategoryCode: z
       .string()
@@ -108,6 +108,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
           })
           .describe('One statute'),
       )
+      .optional()
       .describe('Statutes and sections cited'),
     facilities: z
       .array(
@@ -143,8 +144,9 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
           })
           .describe('One facility'),
       )
+      .optional()
       .describe('One per Registry ID, possibly in several states'),
-    facilitiesTotal: z.number().describe('Across every page'),
+    facilitiesTotal: z.number().optional().describe('Across every page'),
     facilitiesNextOffset: z
       .number()
       .optional()
@@ -154,12 +156,44 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
         z
           .object({
             name: z.string().optional().describe('Defendant name'),
+            defendantType: z.string().optional().describe('Role (criminal)'),
+            district: z.string().optional().describe('Judicial district (criminal)'),
+            state: z.string().optional().describe('State code (criminal)'),
+            docketNumber: z.string().optional().describe('Court docket (criminal)'),
             namedInComplaint: z.boolean().optional().describe('True when the complaint names them'),
             namedInSettlement: z.boolean().optional().describe('True when a settlement names them'),
           })
           .describe('One defendant'),
       )
-      .describe('Empty when ECHO records none, as on many state cases'),
+      .describe('Empty when ECHO records none'),
+    proceedings: z
+      .array(
+        z
+          .object({
+            date: z.string().optional().describe('MM/DD/YYYY'),
+            description: z.string().optional().describe('Event and outcome'),
+            citations: z.string().optional().describe('U.S.C. citations'),
+          })
+          .describe('One proceeding'),
+      )
+      .optional()
+      .describe('Criminal timeline; a charge is not a conviction — each entry states its outcome'),
+    locations: z
+      .array(
+        z
+          .object({
+            city: z.string().optional().describe('City'),
+            county: z.string().optional().describe('County'),
+            state: z.string().optional().describe('State code'),
+            zip: z.string().optional().describe('ZIP code'),
+            epaRegion: z.string().optional().describe('EPA region'),
+            latitude: z.number().optional().describe('Latitude'),
+            longitude: z.number().optional().describe('Longitude'),
+          })
+          .describe('One location'),
+      )
+      .optional()
+      .describe('Criminal locations; no facilities or conclusions'),
     pollutants: z
       .array(
         z
@@ -169,6 +203,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
           })
           .describe('One pollutant'),
       )
+      .optional()
       .describe('Pollutants the case concerns'),
     milestones: z
       .array(
@@ -179,6 +214,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
           })
           .describe('One milestone'),
       )
+      .optional()
       .describe("ECHO's order"),
     enforcementConclusions: z
       .array(
@@ -246,8 +282,9 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
           })
           .describe('One settlement or order concluding part of the case'),
       )
+      .optional()
       .describe("ECHO's order; empty fields absent"),
-    enforcementConclusionsTotal: z.number().describe('Across every page'),
+    enforcementConclusionsTotal: z.number().optional().describe('Across every page'),
     enforcementConclusionsNextOffset: z
       .number()
       .optional()
@@ -266,34 +303,31 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
 
   errors: [
     {
-      reason: 'criminal_case',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'case_id is a criminal (CR_) case number.',
-      recovery:
-        'Pass a civil case number instead; for a criminal case, use its row from epa_echo_search_violations with case_type criminal.',
-    },
-    {
       reason: 'case_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'ECHO has no civil case report for case_id.',
+      when: 'ECHO has no case report for case_id.',
       recovery:
-        "Check the case number: find civil case IDs with epa_echo_search_violations, or a formal action's caseId with epa_echo_get_facility, then retry.",
+        "Check the case number: find case IDs with epa_echo_search_violations, or a formal action's caseId with epa_echo_get_facility, then retry.",
       thrownBy: 'service',
     },
   ],
 
   async handler(input, ctx) {
     const caseId = input.case_id;
-    if (CRIMINAL_CASE_NUMBER.test(caseId)) {
-      throw ctx.fail(
-        'criminal_case',
-        `Case ${caseId} is a criminal case number. ECHO's case report covers civil cases only, so no request was made.`,
-        { caseId },
-      );
-    }
     ctx.log.info('epa_echo_get_case', { caseId });
 
     const report = await getEchoService().getCase(caseId, ctx);
+    if (report.caseType === 'Criminal') {
+      ctx.log.info('epa_echo_get_case completed', {
+        caseId: report.caseId,
+        caseType: report.caseType,
+        defendants: report.defendants.length,
+        proceedings: report.proceedings.length,
+        locations: report.locations.length,
+      });
+      return report;
+    }
+
     const facilities = slicePage(report.facilities, {
       limit: input.facilities_limit,
       offset: input.facilities_offset,
@@ -331,6 +365,10 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
     lines.push(`## ${formatHeading(r.caseName ?? r.caseId)}`);
     lines.push(`**Case ID:** ${escapeMarkdownInline(r.caseId)}`);
     const details: Array<[label: string, value: string | undefined]> = [
+      ['Case Type', r.caseType],
+      ['Fiscal Year', r.fiscalYear !== undefined ? String(r.fiscalYear) : undefined],
+      ['Statutes', r.statutes],
+      ['Citations', r.citations],
       ['Category Code', r.caseCategoryCode],
       ['Enforcement Type', r.enforcementType],
       ['Status', r.caseStatus],
@@ -356,7 +394,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
     if (money) lines.push(money);
     if (r.summary) lines.push('\n### Summary', escapeMarkdownInline(r.summary));
 
-    if (r.lawsAndSections.length > 0) {
+    if (r.lawsAndSections && r.lawsAndSections.length > 0) {
       lines.push('\n### Laws and Sections');
       for (const entry of r.lawsAndSections) {
         const parts = [entry.law, entry.sections, entry.programs].filter(Boolean).join(' — ');
@@ -364,42 +402,48 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
       }
     }
 
-    lines.push(
-      `\n### Facilities (${pageLabel(r.facilities.length, r.facilitiesTotal, r.facilitiesNextOffset)})`,
-    );
-    if (r.facilitiesNextOffset !== undefined) {
-      lines.push(nextOffsetLine(r.facilitiesNextOffset, 'facilities_offset'));
-    }
-    if (r.facilitiesTotal === 0) {
-      lines.push('ECHO lists no facility for this case.');
-    } else if (r.facilities.length > 0) {
-      lines.push('Pass a Registry ID to epa_echo_get_facility for its compliance profile.');
-    }
-    for (const f of r.facilities) {
-      const address = [f.street, f.city, f.state, f.zip].filter(Boolean).join(', ');
-      const programIds = f.programIds
-        .map((p) => [p.system, p.id].filter(Boolean).join(' '))
-        .join(', ');
-      const parts = [
-        f.name,
-        address,
-        f.naicsCodes.length > 0 && `NAICS ${f.naicsCodes.join(', ')}`,
-        f.sicCodes.length > 0 && `SIC ${f.sicCodes.join(', ')}`,
-        programIds && `program IDs ${programIds}`,
-        f.noLongerExists !== undefined &&
-          (f.noLongerExists ? 'no longer exists (FRS)' : 'exists (FRS)'),
-      ]
-        .filter(Boolean)
-        .join(' — ');
-      const id = f.registryId ? `**${escapeMarkdownInline(f.registryId)}**` : 'No Registry ID';
-      lines.push(`- ${id}${parts ? ` — ${escapeMarkdownInline(parts)}` : ''}`);
+    if (r.facilities !== undefined && r.facilitiesTotal !== undefined) {
+      lines.push(
+        `\n### Facilities (${pageLabel(r.facilities.length, r.facilitiesTotal, r.facilitiesNextOffset)})`,
+      );
+      if (r.facilitiesNextOffset !== undefined) {
+        lines.push(nextOffsetLine(r.facilitiesNextOffset, 'facilities_offset'));
+      }
+      if (r.facilitiesTotal === 0) {
+        lines.push('ECHO lists no facility for this case.');
+      } else if (r.facilities.length > 0) {
+        lines.push('Pass a Registry ID to epa_echo_get_facility for its compliance profile.');
+      }
+      for (const f of r.facilities) {
+        const address = [f.street, f.city, f.state, f.zip].filter(Boolean).join(', ');
+        const programIds = f.programIds
+          .map((p) => [p.system, p.id].filter(Boolean).join(' '))
+          .join(', ');
+        const parts = [
+          f.name,
+          address,
+          f.naicsCodes.length > 0 && `NAICS ${f.naicsCodes.join(', ')}`,
+          f.sicCodes.length > 0 && `SIC ${f.sicCodes.join(', ')}`,
+          programIds && `program IDs ${programIds}`,
+          f.noLongerExists !== undefined &&
+            (f.noLongerExists ? 'no longer exists (FRS)' : 'exists (FRS)'),
+        ]
+          .filter(Boolean)
+          .join(' — ');
+        const id = f.registryId ? `**${escapeMarkdownInline(f.registryId)}**` : 'No Registry ID';
+        lines.push(`- ${id}${parts ? ` — ${escapeMarkdownInline(parts)}` : ''}`);
+      }
     }
 
     if (r.defendants.length > 0) {
       lines.push(`\n### Defendants (${r.defendants.length})`);
       for (const d of r.defendants) {
+        const court = [d.district, d.state].filter(Boolean).join(' ');
         const parts = [
           d.name ?? 'Name not recorded',
+          d.defendantType,
+          court || undefined,
+          d.docketNumber && `docket ${d.docketNumber}`,
           namedIn(d.namedInComplaint, 'complaint'),
           namedIn(d.namedInSettlement, 'settlement'),
         ]
@@ -409,7 +453,36 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
       }
     }
 
-    if (r.pollutants.length > 0) {
+    if (r.proceedings && r.proceedings.length > 0) {
+      lines.push(`\n### Proceedings (${r.proceedings.length})`);
+      for (const p of r.proceedings) {
+        const parts = [p.date, p.description, p.citations && `Citations: ${p.citations}`]
+          .filter(Boolean)
+          .join(' — ');
+        lines.push(`- ${escapeMarkdownInline(parts || 'Proceeding not recorded')}`);
+      }
+    }
+
+    if (r.locations && r.locations.length > 0) {
+      lines.push(`\n### Locations (${r.locations.length})`);
+      for (const loc of r.locations) {
+        const place = [loc.city, loc.county, loc.state, loc.zip].filter(Boolean).join(', ');
+        const coords =
+          loc.latitude !== undefined && loc.longitude !== undefined
+            ? `${loc.latitude}, ${loc.longitude}`
+            : loc.latitude !== undefined
+              ? `lat ${loc.latitude}`
+              : loc.longitude !== undefined
+                ? `lon ${loc.longitude}`
+                : undefined;
+        const parts = [place || undefined, loc.epaRegion && `EPA Region ${loc.epaRegion}`, coords]
+          .filter(Boolean)
+          .join(' — ');
+        lines.push(`- ${escapeMarkdownInline(parts || 'Location not recorded')}`);
+      }
+    }
+
+    if (r.pollutants && r.pollutants.length > 0) {
       lines.push('\n### Pollutants');
       for (const p of r.pollutants) {
         const text = [p.name, p.casNumber && `CAS ${p.casNumber}`].filter(Boolean).join(' — ');
@@ -417,7 +490,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
       }
     }
 
-    if (r.milestones.length > 0) {
+    if (r.milestones && r.milestones.length > 0) {
       lines.push('\n### Milestones');
       for (const m of r.milestones) {
         const text = [m.date, m.event].filter(Boolean).join(' — ');
@@ -425,7 +498,11 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
       }
     }
 
-    if (r.enforcementConclusionsTotal > 0) {
+    if (
+      r.enforcementConclusions !== undefined &&
+      r.enforcementConclusionsTotal !== undefined &&
+      r.enforcementConclusionsTotal > 0
+    ) {
       const shown = pageLabel(
         r.enforcementConclusions.length,
         r.enforcementConclusionsTotal,
@@ -438,7 +515,7 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
         );
       }
     }
-    for (const c of r.enforcementConclusions) {
+    for (const c of r.enforcementConclusions ?? []) {
       const title = [c.conclusionNumber && `Conclusion ${c.conclusionNumber}`, c.name ?? c.type]
         .filter(Boolean)
         .join(': ');
@@ -488,6 +565,10 @@ export const echoGetCaseTool = tool('epa_echo_get_case', {
           .join(' — ');
         lines.push(`- SEP: ${escapeMarkdownInline(text || 'no detail')}`);
       }
+    }
+
+    if (r.caseType === 'Criminal') {
+      lines.push('\nECHO criminal case reports carry no facilities or enforcement conclusions.');
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

@@ -12,7 +12,8 @@ import { describeLocationRendering, expectLinearCpu, textOf } from '../../../hel
 
 const mockSearchFacilities = vi.fn();
 
-vi.mock('@/services/echo/echo-service.js', () => ({
+vi.mock('@/services/echo/echo-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/echo/echo-service.js')>()),
   getEchoService: () => ({
     searchFacilities: mockSearchFacilities,
     getFacility: vi.fn(),
@@ -779,4 +780,267 @@ describe('echoSearchFacilitiesTool', () => {
         })[0] as { text: string }
       ).text,
   );
+
+  describe('regression #87: facility_name, city, and county rejection and short-name passthrough', () => {
+    it.each([
+      ['facility_name wildcard %', { state: 'MN', facility_name: '%' }],
+      ['facility_name wildcard _', { state: 'MN', facility_name: '_' }],
+      ['facility_name punctuation ---', { state: 'MN', facility_name: '---' }],
+      ['city wildcard %', { state: 'WY', city: '%' }],
+      ['city wildcard alone', { city: '___' }],
+      ['county wildcard %', { state: 'WY', county: '%' }],
+      ['county suffix-stripped wildcard "% County"', { state: 'WY', county: '% County' }],
+      ['county suffix-stripped punctuation "--- Parish"', { state: 'LA', county: '--- Parish' }],
+      ['facility_name accent-only "É" (folds to wildcard _)', { state: 'MN', facility_name: 'É' }],
+      ['city accent-only "É" (folds to wildcard _)', { state: 'WY', city: 'É' }],
+      ['county suffix-stripped accent-only "É County"', { state: 'WY', county: 'É County' }],
+    ])(
+      'rejects %s with unmatchable_filter ValidationError before any request',
+      async (_label, args) => {
+        const result = await runToolContract(echoSearchFacilitiesTool, args);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'unmatchable_filter', recovery: { hint: expect.any(String) } },
+          },
+        });
+        expect(textOf(result.content)).toContain('unmatchable_filter');
+        expect(mockSearchFacilities).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      'Inc',
+      'Inc.',
+      'Co',
+      'Co.',
+      'Company',
+      'Corp',
+      'Corporation',
+      'LLC',
+      'Ltd',
+      'Ltd.',
+      'Incorporated',
+      'and',
+      '& Co',
+      'Corp & Inc.',
+      '  llc.  ',
+    ])(
+      'rejects stoplist-only facility_name %j with ignored_facility_name ValidationError before any request',
+      async (facilityName) => {
+        const result = await runToolContract(echoSearchFacilitiesTool, {
+          state: 'MN',
+          facility_name: facilityName,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'ignored_facility_name', recovery: { hint: expect.any(String) } },
+          },
+        });
+        expect(textOf(result.content)).toContain('ignored_facility_name');
+        expect(mockSearchFacilities).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '3M',
+      'BP',
+      'GE',
+      'A',
+      '1',
+      'L.L.C.',
+      'U.S.',
+      'A&P',
+      'J B',
+      'GE.',
+      'the',
+      'Limited',
+      'BP Products',
+      'US Steel',
+      '3M & Co',
+      'Café',
+    ])('passes valid facility_name %j unbraced to service and echoes it unbraced', async (name) => {
+      const { enrichment } = await run({ state: 'MN', facility_name: ` ${name} ` });
+      expect(mockSearchFacilities).toHaveBeenCalledWith(
+        expect.objectContaining({ states: ['MN'], facilityName: name }),
+        expect.anything(),
+      );
+      expect(enrichment.effectiveQuery).toBe(`state=MN; facility_name has words ${name}`);
+    });
+
+    it('continues to treat blank facility_name, city, and county as omitted', async () => {
+      const { enrichment } = await run({
+        state: 'MN',
+        facility_name: '   ',
+        city: '  ',
+        county: '  ',
+      });
+      expect(mockSearchFacilities).toHaveBeenCalledWith(
+        { states: ['MN'], limit: 25, offset: 0 },
+        expect.anything(),
+      );
+      expect(enrichment.effectiveQuery).toBe('state=MN');
+    });
+
+    it('validates long facility_name, city, and county inputs in time linear in their length', async () => {
+      // Handler-level scan must stay linear on worst-case whitespace, punctuation, and stoplist runs.
+      const ctx = mockContext();
+      const callSync = (field: 'facility_name' | 'city' | 'county', value: string) =>
+        echoSearchFacilitiesTool.handler(
+          echoSearchFacilitiesTool.input.parse({ state: 'MN', [field]: value }),
+          ctx,
+        );
+      // Confirm no backtracking on schema + handler for standard linear shapes.
+      expectLinearCpu((value) => {
+        const parsed = echoSearchFacilitiesTool.input.safeParse({
+          state: 'MN',
+          facility_name: value,
+        });
+        return parsed.success;
+      });
+      // Confirm repeated stoplist words stay linear as well.
+      const stoplistTimes: number[] = [];
+      for (let size = 5_000; size <= 320_000; size *= 2) {
+        const input = 'inc '.repeat(size / 4);
+        const start = process.threadCpuUsage();
+        try {
+          await callSync('facility_name', input);
+        } catch {
+          // Expected ignored_facility_name rejection.
+        }
+        const used = process.threadCpuUsage(start);
+        const micros = used.user + used.system;
+        expect(micros, `stoplist ${size}`).toBeLessThan(1_000 + size / 10);
+        stoplistTimes.push(micros);
+      }
+      expect(stoplistTimes.at(-1)! / Math.max(stoplistTimes[0]!, 1)).toBeLessThan(256);
+    }, 0);
+  });
+
+  describe('regression #97: sort_by, triOnSiteReleasesInLbs, and quartersInNoncompliance', () => {
+    it.each(['total_penalties', 'tri_on_site_releases', 'quarters_in_noncompliance'] as const)(
+      'forwards sort_by=%s to service and echoes it in effectiveQuery',
+      async (sortBy) => {
+        const { enrichment } = await run({ state: 'LA', naics: '325', sort_by: sortBy });
+        expect(mockSearchFacilities).toHaveBeenCalledWith(
+          expect.objectContaining({ states: ['LA'], naics: '325', sortBy }),
+          expect.anything(),
+        );
+        expect(enrichment.effectiveQuery).toBe(
+          `state=LA; naics begins with 325; sort_by=${sortBy}`,
+        );
+      },
+    );
+
+    it('omits sort_by from service call and effectiveQuery when unset, and rejects unknown values', async () => {
+      const { enrichment } = await run({ state: 'LA' });
+      expect(mockSearchFacilities.mock.calls[0]![0]).not.toHaveProperty('sortBy');
+      expect(enrichment.effectiveQuery).toBe('state=LA');
+      expect(
+        echoSearchFacilitiesTool.input.safeParse({ state: 'LA', sort_by: 'name' }).success,
+      ).toBe(false);
+    });
+
+    it('carries triOnSiteReleasesInLbs and quartersInNoncompliance (including 0) on both surfaces', async () => {
+      const bayer = {
+        ...boeingFacility,
+        name: 'BAYER CROPSCIENCE LP - LULING SITE',
+        quartersInNoncompliance: 0,
+        triOnSiteReleasesInLbs: 17792814,
+      };
+      const zeroOnSite = {
+        ...boeingFacility,
+        registryId: '110000000002',
+        name: 'ZERO ON SITE FACILITY',
+        quartersInNoncompliance: 12,
+        triOnSiteReleasesInLbs: 0,
+      };
+      mockSearchFacilities.mockResolvedValue({ items: [bayer, zeroOnSite], totalCount: 2 });
+
+      const result = await runToolContract(echoSearchFacilitiesTool, {
+        state: 'LA',
+        sort_by: 'tri_on_site_releases',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        facilities: [
+          expect.objectContaining({ quartersInNoncompliance: 0, triOnSiteReleasesInLbs: 17792814 }),
+          expect.objectContaining({ quartersInNoncompliance: 12, triOnSiteReleasesInLbs: 0 }),
+        ],
+        effectiveQuery: 'state=LA; sort_by=tri_on_site_releases',
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('**TRI On-Site Releases:** 17,792,814 lbs');
+      expect(text).toContain('**TRI On-Site Releases:** 0 lbs');
+      expect(text).toContain('**Quarters in Noncompliance (3yr):** 0');
+      expect(text).toContain('**Quarters in Noncompliance (3yr):** 12');
+    });
+  });
+
+  describe('issue #89: St./Saint rewrite, bidirectional notice, and effectiveQuery', () => {
+    it('rewrites St. Paul to ST%PAUL in effectiveQuery, emits Saint Paul notice, and joins with continuation without clobbering stateNotice/limitNotice', async () => {
+      mockSearchFacilities.mockResolvedValueOnce({
+        items: [boeingFacility],
+        totalCount: 2709,
+        nextOffset: 2500,
+      });
+      const result = await runToolContract(echoSearchFacilitiesTool, {
+        state: 'Minnesota',
+        city: 'St. Paul',
+        limit: 5000,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: 'state=MN; city begins with ST%PAUL',
+        stateNotice: 'state "Minnesota" read as MN',
+        limitNotice: expect.stringContaining('cap of 2500'),
+        nextOffset: 2500,
+        notice: expect.stringContaining('Saint Paul'),
+      });
+      const structured = result.structuredContent as { notice?: string };
+      expect(structured.notice).toContain('offset 2500');
+      const text = textOf(result.content);
+      expect(text).toContain('Saint Paul');
+      expect(text).toContain('offset 2500');
+    });
+
+    it('keeps Saint Paul as typed and emits a notice naming St. Paul', async () => {
+      const result = await runToolContract(echoSearchFacilitiesTool, {
+        state: 'MN',
+        city: 'Saint Paul',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: 'state=MN; city begins with Saint Paul',
+        notice: expect.stringContaining('St. Paul'),
+      });
+    });
+
+    it('leaves Stillwater untouched with no spelling notice', async () => {
+      const result = await runToolContract(echoSearchFacilitiesTool, {
+        state: 'MN',
+        city: 'Stillwater',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: 'state=MN; city begins with Stillwater',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('rewrites county St. Louis to ST%LOUIS in effectiveQuery and emits Saint Louis notice', async () => {
+      const result = await runToolContract(echoSearchFacilitiesTool, {
+        state: 'MO',
+        county: 'St. Louis',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: 'state=MO; county begins with ST%LOUIS',
+        notice: expect.stringContaining('Saint Louis'),
+      });
+    });
+  });
 });

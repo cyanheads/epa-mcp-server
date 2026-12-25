@@ -7,7 +7,7 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { echoGetCaseTool } from '@/mcp-server/tools/definitions/echo-get-case.tool.js';
@@ -19,6 +19,11 @@ import {
   CASE_REPORT_10_2026_0276,
   CASE_REPORT_INVALID,
   CASE_REPORT_WA_100446,
+  CRCASE_REPORT_200,
+  CRCASE_REPORT_1053,
+  CRCASE_REPORT_1105,
+  CRCASE_REPORT_1270,
+  CRCASE_REPORT_INVALID_999999,
 } from '../../../services/echo/echo-fixtures.js';
 
 const markdown = new MarkdownIt();
@@ -69,11 +74,6 @@ const CASE_REGISTRY_IDS = [
   '110033144817',
   '110070408553',
 ];
-
-/** ECHO's answer to get_case_report?p_id=CR_1270: the report covers civil cases only. */
-const CRIMINAL_REFUSAL = {
-  Error: { ErrorMessage: 'Case Number or Activity Id CR_1270 is invalid.' },
-};
 
 /** Registry ID of generated facility `i`: distinct below 1,000 and not in ascending order. */
 const generatedRegistryId = (i: number) => `1100${String((i * 37) % 1000).padStart(8, '0')}`;
@@ -187,10 +187,8 @@ const paged = (result: { structuredContent?: unknown }) =>
 const GENERATED_FACILITY_IDS = Array.from({ length: 115 }, (_, i) => generatedRegistryId(i));
 const GENERATED_CONCLUSION_IDS = Array.from({ length: 117 }, (_, i) => generatedConclusionId(i));
 
-const CRIMINAL_HINT =
-  'Pass a civil case number instead; for a criminal case, use its row from epa_echo_search_violations with case_type criminal.';
 const NOT_FOUND_HINT =
-  "Check the case number: find civil case IDs with epa_echo_search_violations, or a formal action's caseId with epa_echo_get_facility, then retry.";
+  "Check the case number: find case IDs with epa_echo_search_violations, or a formal action's caseId with epa_echo_get_facility, then retry.";
 
 beforeEach(() => {
   initEchoService(
@@ -724,38 +722,6 @@ describe('echoGetCaseTool', () => {
   });
 
   describe('errors', () => {
-    it.each(['CR_1270', 'cr_1270', ' CR_1270 '])(
-      'refuses criminal case number %j as criminal_case before any request',
-      async (caseId) => {
-        const urls = serve(CRIMINAL_REFUSAL);
-        const ctx = createMockContext({ errors: echoGetCaseTool.errors });
-
-        await expect(
-          echoGetCaseTool.handler(echoGetCaseTool.input.parse({ case_id: caseId }), ctx),
-        ).rejects.toMatchObject({
-          code: JsonRpcErrorCode.ValidationError,
-          data: { reason: 'criminal_case', caseId: caseId.trim() },
-        });
-        expect(urls).toHaveLength(0);
-      },
-    );
-
-    it('carries the criminal_case recovery on both surfaces', async () => {
-      const urls = serve(CRIMINAL_REFUSAL);
-
-      const result = await runToolContract(echoGetCaseTool, { case_id: 'CR_1270' });
-
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: {
-          code: JsonRpcErrorCode.ValidationError,
-          data: { reason: 'criminal_case', recovery: { hint: CRIMINAL_HINT } },
-        },
-      });
-      expect(textOf(result.content)).toContain(CRIMINAL_HINT);
-      expect(urls).toHaveLength(0);
-    });
-
     it('fails an unknown case number as case_not_found after one request, with its recovery on both surfaces', async () => {
       const urls = serve(CASE_REPORT_INVALID);
 
@@ -788,6 +754,296 @@ describe('echoGetCaseTool', () => {
         error: { code: JsonRpcErrorCode.InvalidParams },
       });
       expect(urls).toHaveLength(0);
+    });
+  });
+
+  describe('issue #98: criminal cases', () => {
+    it.each(['CR_1270', 'cr_1270', ' CR_1270 '])(
+      'returns CR_1270 on both surfaces for %j from one get_crcase_report request',
+      async (inputId) => {
+        const urls = serve(CRCASE_REPORT_1270);
+
+        const result = await runToolContract(echoGetCaseTool, { case_id: inputId });
+
+        expect(result.isError).toBeFalsy();
+        expect(urls).toHaveLength(1);
+        expect(urls[0]!.pathname).toMatch(/\/case_rest_services\.get_crcase_report$/);
+        expect(urls[0]!.searchParams.get('p_id')).toBe('1270');
+        expect(result.structuredContent).toEqual({
+          caseId: 'CR_1270',
+          caseType: 'Criminal',
+          fiscalYear: 2007,
+          statutes: 'MARPOL Protocol - Prevention of Pollution from Ships',
+          citations: '33 U.S.C. 1908(a)',
+          summary: CRCASE_REPORT_1270.Results.CRCaseInformation.CaseSummary,
+          defendants: [
+            {
+              name: 'Ilias Ntais',
+              defendantType: 'Principal Defendant',
+              district: 'W.D.',
+              state: 'WA',
+              docketNumber: 'CR06-5661RBL',
+            },
+            {
+              name: 'Irika Maritime SA',
+              defendantType: 'Defendant',
+              district: 'W.D.',
+              state: 'WA',
+              docketNumber: 'CR06-5661RBL',
+            },
+          ],
+          proceedings: [
+            {
+              date: '11/03/2006',
+              description: CRCASE_REPORT_1270.Results.CRDetails[0]!.DetailDesc,
+              citations: '33 U.S.C. 1908(a)',
+            },
+            {
+              date: '12/12/2006',
+              description: CRCASE_REPORT_1270.Results.CRDetails[1]!.DetailDesc,
+            },
+            {
+              date: '01/23/2007',
+              description: CRCASE_REPORT_1270.Results.CRDetails[2]!.DetailDesc,
+            },
+          ],
+          locations: [
+            {
+              state: 'WA',
+              epaRegion: '10',
+              latitude: 45.6435,
+              longitude: -122.7023,
+            },
+          ],
+        });
+        const text = textOf(result.content);
+        const sections = readSections(text);
+        expect([...sections.keys()]).toEqual([
+          '',
+          'CR_1270',
+          'Summary',
+          'Defendants (2)',
+          'Proceedings (3)',
+          'Locations (1)',
+        ]);
+        expect(sections.get('CR_1270')).toEqual([
+          'Case ID: CR_1270',
+          'Case Type: Criminal',
+          'Fiscal Year: 2007',
+          'Statutes: MARPOL Protocol - Prevention of Pollution from Ships',
+          'Citations: 33 U.S.C. 1908(a)',
+        ]);
+        expect(sections.get('Defendants (2)')).toEqual([
+          'Ilias Ntais — Principal Defendant — W.D. WA — docket CR06-5661RBL',
+          'Irika Maritime SA — Defendant — W.D. WA — docket CR06-5661RBL',
+        ]);
+        expect(sections.get('Proceedings (3)')).toEqual([
+          `11/03/2006 — ${CRCASE_REPORT_1270.Results.CRDetails[0]!.DetailDesc} — Citations: 33 U.S.C. 1908(a)`,
+          `12/12/2006 — ${CRCASE_REPORT_1270.Results.CRDetails[1]!.DetailDesc}`,
+          `01/23/2007 — ${CRCASE_REPORT_1270.Results.CRDetails[2]!.DetailDesc}`,
+        ]);
+        expect(sections.get('Locations (1)')).toEqual([
+          'WA — EPA Region 10 — 45.6435, -122.7023',
+          'ECHO criminal case reports carry no facilities or enforcement conclusions.',
+        ]);
+      },
+    );
+
+    it('renders CR_200 sparse criminal report: drops all-null location, omits statutes/defendants/locations headings, escapes literal asterisks in summary', async () => {
+      serve(CRCASE_REPORT_200);
+
+      const result = await runToolContract(echoGetCaseTool, { case_id: 'CR_200' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        caseId: 'CR_200',
+        caseType: 'Criminal',
+        fiscalYear: 1986,
+        defendants: [],
+        locations: [],
+      });
+      expect(result.structuredContent).not.toHaveProperty('statutes');
+      const text = textOf(result.content);
+      const sections = readSections(text);
+      expect([...sections.keys()]).toEqual(['', 'CR_200', 'Summary', 'Proceedings (3)']);
+      expect(sections.get('Summary')).toEqual([
+        CRCASE_REPORT_200.Results.CRCaseInformation.CaseSummary,
+      ]);
+      expect(
+        sections
+          .get('Proceedings (3)')
+          ?.slice(0, 3)
+          .map((l) => l.slice(0, 10)),
+      ).toEqual(['05/08/1986', '08/01/1986', '08/07/1986']);
+      expect(text).toContain(
+        'ECHO criminal case reports carry no facilities or enforcement conclusions.',
+      );
+    });
+
+    it('renders CR_1053 without citations and CR_1105 with 2 locations and 1998→2001 dates', async () => {
+      serve(CRCASE_REPORT_1053);
+      const r1053 = await runToolContract(echoGetCaseTool, { case_id: 'CR_1053' });
+      expect(r1053.isError).toBeFalsy();
+      expect(r1053.structuredContent).not.toHaveProperty('citations');
+      expect(textOf(r1053.content)).not.toContain('**Citations:**');
+
+      vi.restoreAllMocks();
+      serve(CRCASE_REPORT_1105);
+      const r1105 = await runToolContract(echoGetCaseTool, { case_id: 'CR_1105' });
+      expect(r1105.isError).toBeFalsy();
+      const sections = readSections(textOf(r1105.content));
+      expect(sections.get('Locations (2)')?.slice(0, 2)).toEqual([
+        'LA — EPA Region 06 — 32.35244, -90.8777',
+        'MS — EPA Region 04 — 32.35244, -90.8777',
+      ]);
+    });
+
+    it('accepts paging inputs as no-op on criminal reports without emitting civil fields or truncated', async () => {
+      const urls = serve(CRCASE_REPORT_1270);
+
+      const result = await runToolContract(echoGetCaseTool, {
+        case_id: 'CR_1270',
+        facilities_limit: 5,
+        facilities_offset: 10,
+        enforcement_conclusions_limit: 2,
+        enforcement_conclusions_offset: 3,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(urls).toHaveLength(1);
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect(sc.caseId).toBe('CR_1270');
+      for (const civilKey of [
+        'lawsAndSections',
+        'facilities',
+        'facilitiesTotal',
+        'facilitiesNextOffset',
+        'pollutants',
+        'milestones',
+        'enforcementConclusions',
+        'enforcementConclusionsTotal',
+        'enforcementConclusionsNextOffset',
+        'truncated',
+      ]) {
+        expect(sc).not.toHaveProperty(civilKey);
+      }
+      expect(textOf(result.content)).not.toContain('Truncated');
+    });
+
+    it.each([
+      { facilities_limit: 0 },
+      { facilities_offset: -1 },
+      { enforcement_conclusions_limit: 1.5 },
+      { enforcement_conclusions_offset: -2 },
+    ])(
+      'still rejects invalid paging value %j on a criminal case ID without a request',
+      async (paging) => {
+        const urls = serve(CRCASE_REPORT_1270);
+
+        const result = await runToolContract(echoGetCaseTool, {
+          case_id: 'CR_1270',
+          ...paging,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            data: { issues: [expect.objectContaining({ path: Object.keys(paging) })] },
+          },
+        });
+        expect(urls).toHaveLength(0);
+      },
+    );
+
+    it('fails CR_999999 as case_not_found after 1 request with recovery on both surfaces', async () => {
+      const urls = serve(CRCASE_REPORT_INVALID_999999);
+
+      const result = await runToolContract(echoGetCaseTool, { case_id: 'CR_999999' });
+
+      expect(urls).toHaveLength(1);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'case_not_found', caseId: 'CR_999999' },
+        },
+      });
+      expect(textOf(result.content)).toContain('CR_999999');
+    });
+
+    it.each(['CR_0', 'CR_abc', 'CR_'])(
+      'fails %j as case_not_found with 0 requests',
+      async (caseId) => {
+        const urls = serve(CRCASE_REPORT_1270);
+
+        const result = await runToolContract(echoGetCaseTool, { case_id: caseId });
+
+        expect(urls).toHaveLength(0);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.NotFound,
+            data: { reason: 'case_not_found', caseId },
+          },
+        });
+      },
+    );
+
+    it('no longer declares criminal_case in its error contract', () => {
+      expect(echoGetCaseTool.errors?.map((e) => e.reason)).toEqual(['case_not_found']);
+    });
+
+    it('escapes Markdown syntax in criminal upstream strings on content[]', async () => {
+      const hostile = 'A *plant* [link](https://example.com) <b>raw</b>\n# heading';
+      serve({
+        Results: {
+          Message: 'Success',
+          CRCaseInformation: {
+            CaseIdentifier: '777',
+            FiscalYear: '2025',
+            Statutes: hostile,
+            Citations: hostile,
+            CaseSummary: hostile,
+          },
+          CRDefendants: [
+            {
+              Name: hostile,
+              DefendantType: hostile,
+              District: hostile,
+              State: 'WA',
+              DocketNumber: hostile,
+            },
+          ],
+          CRDetails: [
+            {
+              DetailDate: '01-JAN-25',
+              DetailDesc: hostile,
+              DetailCitations: hostile,
+            },
+          ],
+          Locations: [
+            {
+              City: hostile,
+              County: hostile,
+              State: 'WA',
+              Zip: '98101',
+              EPARegion: '10',
+              Latitude: '47.6',
+              Longitude: '-122.3',
+            },
+          ],
+        },
+      });
+
+      const result = await runToolContract(echoGetCaseTool, { case_id: 'CR_777' });
+
+      expect(result.isError).toBeFalsy();
+      const tokens = markdown.parse(textOf(result.content), {});
+      const inline = tokens.flatMap((token) => token.children ?? []);
+      expect(
+        inline.some((token) => token.type === 'link_open' || token.type === 'html_inline'),
+      ).toBe(false);
     });
   });
 });

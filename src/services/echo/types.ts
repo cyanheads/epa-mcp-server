@@ -37,6 +37,8 @@ export interface RawEchoFacility {
   SDWISFlag?: string | null;
   /** Space-separated TRI facility IDs ("77506CLNSC1423H 7750WVNKCR1431P"); null when the facility has none. */
   TRIIDs?: string | null;
+  /** TRI on-site releases in pounds for ECHO's latest TRI year. */
+  TRIOnSiteReleases?: string | null;
   /** TRI releases and transfers in pounds for ECHO's latest TRI year. */
   TRIReleasesTransfers?: string | null;
   [key: string]: string | null | undefined;
@@ -228,6 +230,80 @@ export interface RawEchoDfrNaicsCode {
   SourceID?: string;
 }
 
+/** One 90th-percentile lead sample from get_dfr `LeadAndCopperRule5Yr.Sources[].LeadSamples[]`. */
+export interface RawEchoDfrLeadSample {
+  PB90?: string | null;
+  PB90Dates?: string | null;
+  PB90Units?: string | null;
+  PB90Value?: string | null;
+}
+
+/** One 90th-percentile copper sample from get_dfr `LeadAndCopperRule5Yr.Sources[].CopperSamples[]`. */
+export interface RawEchoDfrCopperSample {
+  CU90?: string | null;
+  CU90Dates?: string | null;
+  CU90Units?: string | null;
+  CU90Value?: string | null;
+}
+
+/** One PWSID's 5-year Lead and Copper Rule block from get_dfr `LeadAndCopperRule5Yr.Sources[]`. */
+export interface RawEchoDfrLeadAndCopperSource {
+  CopperSamples?: RawEchoDfrCopperSample[];
+  CuALE?: string | null;
+  CuALEUnits?: string | null;
+  CuALEValue?: string | null;
+  LeadSamples?: RawEchoDfrLeadSample[];
+  PbALE?: string | null;
+  PbALEUnits?: string | null;
+  PbALEValue?: string | null;
+  SourceID?: string | null;
+}
+
+/** One SDWA sanitary survey from get_dfr `SanitarySurveys.Sources[].SanitarySurvey[]`. */
+export interface RawEchoDfrSanitarySurvey {
+  Agency?: string | null;
+  DataVerification?: string | null;
+  DataVerificationDesc?: string | null;
+  Distribution?: string | null;
+  DistributionDesc?: string | null;
+  Financial?: string | null;
+  FinancialDesc?: string | null;
+  FinishedWaterStorage?: string | null;
+  FinishedWaterStorageDesc?: string | null;
+  ManagementOperation?: string | null;
+  ManagementOperationDesc?: string | null;
+  OperatorCompliance?: string | null;
+  OperatorComplianceDesc?: string | null;
+  OtherEvaluation?: string | null;
+  OtherEvaluationDesc?: string | null;
+  Pumps?: string | null;
+  PumpsDesc?: string | null;
+  Security?: string | null;
+  SecurityDesc?: string | null;
+  Source?: string | null;
+  SourceDesc?: string | null;
+  SourceID?: string | null;
+  Treatment?: string | null;
+  TreatmentDesc?: string | null;
+  /** MM/DD/YYYY. */
+  VisitDate?: string | null;
+  VisitType?: string | null;
+}
+
+/** One informal enforcement notice from get_dfr `Notices.Notice[]`. */
+export interface RawEchoDfrNotice {
+  ActionType?: string | null;
+  EnfIdentifier?: string | null;
+  EPASystem?: string | null;
+  LeadAgency?: string | null;
+  /** MM/DD/YYYY. */
+  NoticeDate?: string | null;
+  /** "Y" when counted in EnforcementComplianceSummaries.Summaries[].InformalActions; "N" otherwise. */
+  OfficialFlag?: string | null;
+  SourceID?: string | null;
+  Statute?: string | null;
+}
+
 /** A single permit/program record from dfr_rest_services.get_dfr Results.Permits[]. */
 export interface RawEchoDfrPermit {
   EPARegion?: string;
@@ -341,6 +417,12 @@ export interface RawEchoDfrFullResponse {
     RCRACompliance?: { Sources?: Array<{ Violations?: RawEchoDfrRcraViolation[] }> };
     /** CAA compliance over 12 quarters; `{}` for a facility with no ICIS-Air record. */
     AirCompliance?: { Sources?: Array<{ HPVProgramsPollutants?: RawEchoDfrHpv[] }> };
+    /** Five-year Lead and Copper Rule 90th-percentile tap results; `{}` when none. */
+    LeadAndCopperRule5Yr?: { Sources?: RawEchoDfrLeadAndCopperSource[] };
+    /** Five-year informal enforcement notices across programs; `{}` when none. */
+    Notices?: { Notice?: RawEchoDfrNotice[] };
+    /** SDWA sanitary surveys; `{}` when none. */
+    SanitarySurveys?: { Sources?: Array<{ SanitarySurvey?: RawEchoDfrSanitarySurvey[] }> };
     Message?: string;
   };
 }
@@ -525,6 +607,56 @@ export interface RawEchoCaseReportResponse {
   };
 }
 
+/** `CRCaseInformation` of a case_rest_services.get_crcase_report body. */
+export interface RawEchoCriminalCaseInformation {
+  CaseIdentifier?: string | null;
+  CaseSummary?: string | null;
+  Citations?: string | null;
+  FiscalYear?: string | null;
+  Statutes?: string | null;
+}
+
+/** One `CRDefendants` entry of a criminal case report. */
+export interface RawEchoCriminalDefendant {
+  DefendantType?: string | null;
+  District?: string | null;
+  DocketNumber?: string | null;
+  Name?: string | null;
+  State?: string | null;
+}
+
+/** One `CRDetails` entry of a criminal case report; `DetailDate` is Oracle `DD-MON-YY`. */
+export interface RawEchoCriminalDetail {
+  DetailCitations?: string | null;
+  DetailDate?: string | null;
+  DetailDesc?: string | null;
+}
+
+/** One `Locations` entry of a criminal case report; older cases may return an all-null row. */
+export interface RawEchoCriminalLocation {
+  City?: string | null;
+  County?: string | null;
+  EPARegion?: string | null;
+  Latitude?: string | null;
+  Longitude?: string | null;
+  State?: string | null;
+  Zip?: string | null;
+}
+
+/**
+ * Raw case_rest_services.get_crcase_report body. An unknown or invalid prosecution summary ID
+ * answers HTTP 200 with a top-level `Error` and no `Results`.
+ */
+export interface RawEchoCriminalCaseReportResponse {
+  Results?: {
+    CRCaseInformation?: RawEchoCriminalCaseInformation | null;
+    CRDefendants?: RawEchoCriminalDefendant[] | null;
+    CRDetails?: RawEchoCriminalDetail[] | null;
+    Locations?: RawEchoCriminalLocation[] | null;
+    Message?: string;
+  };
+}
+
 /** Normalized EPA facility record for tool responses. */
 export interface EpaFacility {
   city?: string;
@@ -542,12 +674,14 @@ export interface EpaFacility {
     tri: boolean;
     sdwa: boolean;
   };
+  quartersInNoncompliance?: number;
   registryId: string;
   state?: string;
   street?: string;
   totalPenaltiesInDollars?: number;
   /** TRI facility IDs in ECHO's order; empty when the facility has none. */
   triFacilityIds: string[];
+  triOnSiteReleasesInLbs?: number;
   triReleasesTransfersInLbs?: number;
   zip?: string;
 }
@@ -628,17 +762,47 @@ export interface EpaEnforcementConclusion {
   type?: string;
 }
 
+/** One defendant named in a civil or criminal enforcement case report. */
+export interface EpaCaseDefendant {
+  defendantType?: string;
+  district?: string;
+  docketNumber?: string;
+  name?: string;
+  namedInComplaint?: boolean;
+  namedInSettlement?: boolean;
+  state?: string;
+}
+
+/** One chronological charge, plea, trial, or sentencing event in a criminal case report. */
+export interface EpaCriminalProceeding {
+  citations?: string;
+  date?: string;
+  description?: string;
+}
+
+/** One location recorded on a criminal case report. */
+export interface EpaCriminalLocation {
+  city?: string;
+  county?: string;
+  epaRegion?: string;
+  latitude?: number;
+  longitude?: number;
+  state?: string;
+  zip?: string;
+}
+
 /** A civil enforcement case report from case_rest_services.get_case_report. */
-export interface EpaCaseReport {
+export interface EpaCivilCaseReport {
   caseCategoryCode?: string;
   caseId: string;
   caseName?: string;
   caseStatus?: string;
   caseStatusDate?: string;
+  caseType?: undefined;
   complianceActionCostInDollars?: number;
   costRecoveryInDollars?: number;
   courtDocketNumber?: string;
-  defendants: Array<{ name?: string; namedInComplaint?: boolean; namedInSettlement?: boolean }>;
+  defendants: EpaCaseDefendant[];
   dojDocketNumber?: string;
   enforcementConclusions: EpaEnforcementConclusion[];
   enforcementOutcome?: string;
@@ -656,6 +820,22 @@ export interface EpaCaseReport {
   supplementalProjectCostInDollars?: number;
   violations?: string;
 }
+
+/** A criminal enforcement case report from case_rest_services.get_crcase_report. */
+export interface EpaCriminalCaseReport {
+  caseId: string;
+  caseType: 'Criminal';
+  citations?: string;
+  defendants: EpaCaseDefendant[];
+  fiscalYear?: number;
+  locations: EpaCriminalLocation[];
+  proceedings: EpaCriminalProceeding[];
+  statutes?: string;
+  summary?: string;
+}
+
+/** A civil or criminal enforcement case report. */
+export type EpaCaseReport = EpaCivilCaseReport | EpaCriminalCaseReport;
 
 /** One drinking-water violation in a facility profile; fields ECHO leaves empty are absent. */
 export interface EpaDrinkingWaterViolation {
@@ -740,6 +920,52 @@ export interface EpaHighPriorityViolation {
   violationId?: string;
 }
 
+/** One 90th-percentile sampled-tap lead or copper measurement for a public water system. */
+export interface EpaLeadAndCopperSample {
+  /** Sampling period (`YYYY-MM-DD - YYYY-MM-DD`). */
+  period?: string;
+  /** PWSID recorded against. */
+  sourceId?: string;
+  units?: string;
+  value?: number;
+}
+
+/** Five-year SDWA Lead and Copper Rule 90th-percentile sampled-tap results. */
+export interface EpaLeadAndCopper {
+  copperActionLevel?: string;
+  copperSamples: EpaLeadAndCopperSample[];
+  leadActionLevel?: string;
+  leadSamples: EpaLeadAndCopperSample[];
+}
+
+/** One evaluated area finding inside an SDWA sanitary survey. */
+export interface EpaSanitarySurveyFinding {
+  category: string;
+  code?: string;
+  description?: string;
+}
+
+/** One SDWA sanitary survey visit and its evaluated area findings. */
+export interface EpaSanitarySurvey {
+  agency?: string;
+  findings: EpaSanitarySurveyFinding[];
+  sourceId?: string;
+  visitDate?: string;
+  visitType?: string;
+}
+
+/** One informal enforcement notice from ECHO's 5-year Notices history. */
+export interface EpaInformalAction {
+  actionType?: string;
+  enforcementId?: string;
+  leadAgency?: string;
+  noticeDate?: string;
+  /** True when counted in `programCompliance[].informalActions`. */
+  official?: boolean;
+  sourceId?: string;
+  statute?: string;
+}
+
 /** One statute's ECHO enforcement and compliance summary. */
 export interface EpaProgramCompliance {
   currentStatus?: string;
@@ -797,6 +1023,12 @@ export interface EpaFacilityProfile {
   }>;
   /** The report's Clean Air Act High Priority Violations, in ECHO's order. */
   highPriorityViolations: EpaHighPriorityViolation[];
+  /** One page of the report's informal enforcement notices, newest first. */
+  informalActions: EpaInformalAction[];
+  /** Offset of the next page, present exactly when more informal actions follow. */
+  informalActionsNextOffset?: number;
+  /** Informal enforcement notices in the 5-year history, across all pages. */
+  informalActionsTotal: number;
   /** One page of the report's compliance monitoring records, newest first. */
   inspections: Array<{
     activityDate?: string;
@@ -812,6 +1044,8 @@ export interface EpaFacilityProfile {
   /** Records in the 5-year history, across all pages. */
   inspectionsTotal: number;
   latitude?: number;
+  /** Five-year SDWA Lead and Copper Rule 90th-percentile tap results; absent when non-SDWA and empty. */
+  leadAndCopper?: EpaLeadAndCopper;
   longitude?: number;
   /** NAICS codes the facility's program sources record, ascending by code. */
   naics: EpaNaicsCode[];
@@ -833,6 +1067,8 @@ export interface EpaFacilityProfile {
   /** RCRA violations in the report, across all pages. */
   rcraViolationsTotal: number;
   registryId: string;
+  /** SDWA sanitary surveys, newest first; absent when non-SDWA and empty. */
+  sanitarySurveys?: EpaSanitarySurvey[];
   state?: string;
   street?: string;
   /** TRI facility IDs, most recently reported first. */

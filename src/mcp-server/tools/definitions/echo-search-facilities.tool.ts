@@ -39,8 +39,12 @@ import {
   pagingEnrichment,
   pagingTrailer,
 } from '@/mcp-server/tools/paging.js';
-import { bareCountyName } from '@/services/county-name.js';
-import { getEchoService } from '@/services/echo/echo-service.js';
+import { stripCountySuffix } from '@/services/county-name.js';
+import {
+  foldEchoAccents,
+  formatEchoPlaceParam,
+  getEchoService,
+} from '@/services/echo/echo-service.js';
 import { greatCircleMiles } from '@/services/great-circle.js';
 
 /**
@@ -57,11 +61,64 @@ const SEARCH_PAGE = { defaultLimit: 25, cap: 2500 } as const;
 const COUNTY_FIPS_PATTERN = /^\s*(?:\d{5}\s*)?$/;
 const NAICS_PATTERN = /^\s*(?:\d{2,6}\s*)?$/;
 const NO_COMMA_PATTERN = /^[^,]*$/;
+const HAS_ALNUM = /[\p{L}\p{N}]/u;
+
+/** True when `text` contains any non-ASCII code unit (the only inputs `foldEchoAccents` can wildcard). */
+function hasNonAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+/** Words ECHO's `p_fn` tokenizer ignores when they make up the entire `facility_name`. */
+const ECHO_IGNORED_NAME_WORDS = new Set([
+  'inc',
+  'co',
+  'company',
+  'corp',
+  'corporation',
+  'llc',
+  'ltd',
+  'incorporated',
+  'and',
+]);
+
+/**
+ * True when every whitespace-delimited word in `trimmed` (dropping standalone `&` and stripping
+ * at most one trailing `.` per word, case-insensitive) is in ECHO's 9-word stoplist. Single-pass
+ * linear scan returning early on the first non-ignored word.
+ */
+function isIgnoredFacilityName(trimmed: string): boolean {
+  let hasWord = false;
+  const nonSpace = /\S+/g;
+  for (let match = nonSpace.exec(trimmed); match !== null; match = nonSpace.exec(trimmed)) {
+    const word = match[0];
+    if (word === '&') continue;
+    hasWord = true;
+    const bare = word.endsWith('.') ? word.slice(0, -1) : word;
+    if (!ECHO_IGNORED_NAME_WORDS.has(bare.toLowerCase())) return false;
+  }
+  return hasWord;
+}
+
+/** Spelling-variant notice for an ECHO `city` or `county` St./Saint rewrite. */
+function echoPlaceSpellingNotice(
+  field: 'city' | 'county',
+  raw: string | undefined,
+  fmt: ReturnType<typeof formatEchoPlaceParam> | undefined,
+): string | undefined {
+  if (!fmt?.alternate || !raw) return undefined;
+  const suffix = `ECHO also records facilities under "${fmt.alternate}" — search ${field} "${fmt.alternate}" separately to include them.`;
+  return fmt.rewritten
+    ? `${field} "${raw}" was searched as ${fmt.value} (matching St. and St); ${suffix}`
+    : suffix;
+}
 
 export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
   title: 'Search EPA Facilities',
   description:
-    'ECHO: Search EPA-regulated facilities by location, county, facility name, NAICS industry code, environmental program, or compliance status across CAA, CWA, RCRA, TRI, and SDWA. Returns facility name, EPA Registry ID, coordinates, county FIPS code, per-program registration flags, TRI facility IDs, five-year inspection and penalty totals, and TRI release totals. Registry IDs returned here feed epa_echo_get_facility; TRI facility IDs feed epa_tri_get_facility_releases. Supports proximity search via latitude + longitude + radius_miles, whose rows add distanceMiles from that point. At least one geographic filter (zip_code, state, city, county_fips, or a complete latitude+longitude+radius_miles triple) is required — unscoped searches time out. Page past limit with offset and nextOffset.',
+    'ECHO: Search EPA-regulated facilities by location, county, facility name, NAICS industry code, environmental program, or compliance status across CAA, CWA, RCRA, TRI, and SDWA, optionally sorted by total penalties, TRI on-site releases, or noncompliance quarters. Returns facility name, EPA Registry ID, coordinates, county FIPS code, per-program registration flags, TRI facility IDs, three-year noncompliance quarters, five-year inspection and penalty totals, and TRI total and on-site release totals. Registry IDs returned here feed epa_echo_get_facility; TRI facility IDs feed epa_tri_get_facility_releases. Supports proximity search via latitude + longitude + radius_miles, whose rows add distanceMiles from that point. At least one geographic filter (zip_code, state, city, county_fips, or a complete latitude+longitude+radius_miles triple) is required — unscoped searches time out. Page past limit with offset and nextOffset.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -75,13 +132,13 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       .string()
       .optional()
       .describe(
-        'City name, case-insensitive; matches cities that begin with it ("TACOMA", or "SEAT" for SEATTLE and SEATAC). Pair with state.',
+        'City name, case-insensitive prefix match ("TACOMA", or "SEAT" for SEATTLE and SEATAC). Accented Latin letters match via wildcard; separate-word St./St searches ST% (check notice for Saint). Pair with state.',
       ),
     county: z
       .string()
       .optional()
       .describe(
-        'County name, case-insensitive. A trailing County, Parish, Borough, City and Borough, Census Area, or Municipality is dropped ("King County" searches KING), then it matches recorded county names that begin with it, so KING in VA also matches KING GEORGE. Requires state, and matches in each state listed. Covers every registration ECHO places in the county, including ones with no program record that county_fips leaves out.',
+        'County name, case-insensitive prefix match after dropping County/Parish/Borough/City and Borough/Census Area/Municipality ("King County" searches KING; KING in VA also matches KING GEORGE). Accented Latin letters match via wildcard; St./St searches ST% (check notice for Saint). Requires state. Covers registrations county_fips omits.',
       ),
     county_fips: z
       .string()
@@ -98,7 +155,7 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       )
       .optional()
       .describe(
-        'Facility name words, case-insensitive: every word must appear as a whole word, in any order, in a name ECHO records for the facility, so "BOEING" matches BOEING PLANT 2 and "OEING" matches nothing. A match can come from another name ECHO records for the facility, so a returned name can lack the words. No commas. Pair with a geographic filter.',
+        'Facility name words, case-insensitive: every word must appear as a whole word, in any order, in a name ECHO records for the facility, so "BOEING" matches BOEING PLANT 2 and "OEING" matches nothing. Accented Latin letters match via wildcard. A match can come from another name ECHO records for the facility. No commas. Pair with a geographic filter.',
       ),
     naics: z
       .string()
@@ -148,6 +205,12 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       .describe(
         'When true, return only facilities with at least one program in significant noncompliance (complianceStatus "Significant Violation")',
       ),
+    sort_by: z
+      .enum(['total_penalties', 'tri_on_site_releases', 'quarters_in_noncompliance'])
+      .optional()
+      .describe(
+        'Sort highest first: total_penalties, tri_on_site_releases, or quarters_in_noncompliance. Omit for ECHO default order.',
+      ),
     limit: limitSchema({ ...SEARCH_PAGE, noun: 'facilities' }),
     offset: offsetSchema('facilities'),
   }),
@@ -195,6 +258,14 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
               .describe(
                 "TRI releases and transfers in pounds, ECHO's latest TRI year; for per-chemical detail pass a triFacilityIds entry, not the Registry ID, to epa_tri_get_facility_releases",
               ),
+            triOnSiteReleasesInLbs: z
+              .number()
+              .optional()
+              .describe("TRI on-site releases in pounds, ECHO's latest TRI year"),
+            quartersInNoncompliance: z
+              .number()
+              .optional()
+              .describe('Quarters with noncompliance of the last 12'),
             inspectionCount: z.number().optional().describe('Last five years, all programs'),
             totalPenaltiesInDollars: z
               .number()
@@ -203,7 +274,7 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
           })
           .describe('One facility'),
       )
-      .describe("Matching facilities, ECHO's order"),
+      .describe('Matching facilities, in sort_by or ECHO order'),
     totalCount: z.number().describe('Matches before limit and offset'),
     message: z.string().optional().describe('Recovery hint on an empty page; absent otherwise.'),
   }),
@@ -215,7 +286,9 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
     notice: z
       .string()
       .optional()
-      .describe('Present when more facilities follow: the continuing offset.'),
+      .describe(
+        'Present when St./Saint spelling variants apply or more facilities follow (names the offset).',
+      ),
   },
   enrichmentTrailer: {
     ...pagingTrailer,
@@ -245,6 +318,20 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       recovery:
         'Add state with county, since county names repeat across states, or pass county_fips, which names one county on its own.',
     },
+    {
+      reason: 'unmatchable_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'facility_name, city, or suffix-stripped county has no letter or digit.',
+      recovery:
+        'Include at least one letter or digit in facility_name, city, or county, or omit that filter.',
+    },
+    {
+      reason: 'ignored_facility_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'facility_name contains only words ECHO ignores (Inc, Co, Company, Corp, Corporation, LLC, Ltd, Incorporated, and).',
+      recovery:
+        'Include a distinctive word from the facility name alongside or instead of generic corporate suffixes, or omit facility_name.',
+    },
   ],
 
   async handler(input, ctx) {
@@ -267,11 +354,35 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
     const { states, notice: stateNotice } = normalizeStateList(input.state);
     const zipCodes = normalizeZipList(input.zip_code);
     const city = input.city?.trim() || undefined;
-    const county = input.county?.trim() ? bareCountyName(input.county) : undefined;
+    const countyStripped = input.county?.trim() ? stripCountySuffix(input.county) : undefined;
+    const county = countyStripped?.toUpperCase();
     const countyFips = input.county_fips?.trim() || undefined;
     const facilityName = input.facility_name?.trim() || undefined;
     const naics = input.naics?.trim() || undefined;
     const program = input.programs?.[0];
+
+    for (const [field, value] of [
+      ['facility_name', facilityName],
+      ['city', city],
+      ['county', county],
+    ] as const) {
+      if (
+        value !== undefined &&
+        !HAS_ALNUM.test(hasNonAscii(value) ? foldEchoAccents(value) : value)
+      ) {
+        throw ctx.fail(
+          'unmatchable_filter',
+          `${field} "${value}" must contain at least one letter or digit: ECHO treats wildcard-only values as unfiltered.`,
+          { field },
+        );
+      }
+    }
+    if (facilityName !== undefined && isIgnoredFacilityName(facilityName)) {
+      throw ctx.fail(
+        'ignored_facility_name',
+        `facility_name "${facilityName}" contains only words ECHO ignores, which would return every facility in the area.`,
+      );
+    }
 
     if (county && !states) {
       throw ctx.fail('county_requires_state', `county "${county}" needs state.`);
@@ -298,6 +409,7 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       naics,
       ...(hasProximity && { latitude, longitude, radiusMiles }),
       programs: input.programs,
+      sortBy: input.sort_by,
       limit,
       offset: input.offset,
     });
@@ -316,17 +428,27 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
         ...(input.active_only && { activeOnly: input.active_only }),
         ...(program && { program }),
         ...(input.has_violation && { hasViolation: input.has_violation }),
+        ...(input.sort_by && { sortBy: input.sort_by }),
         limit,
         offset: input.offset,
       },
       ctx,
     );
 
+    const cityFmt = city ? formatEchoPlaceParam(city) : undefined;
+    const countyFmt = countyStripped ? formatEchoPlaceParam(countyStripped) : undefined;
+    const countyQueryValue =
+      countyFmt && county
+        ? countyFmt.rewritten
+          ? countyFmt.value
+          : foldEchoAccents(county)
+        : undefined;
+
     echoQuery(ctx, [
       zipCodes && equalsTerm('zip_code', zipCodes.join(',')),
       states && equalsTerm('state', states.join(',')),
-      city && beginsWithTerm('city', city),
-      county && beginsWithTerm('county', county),
+      cityFmt && beginsWithTerm('city', cityFmt.value),
+      countyQueryValue && beginsWithTerm('county', countyQueryValue),
       countyFips && equalsTerm('county_fips', countyFips),
       facilityName && `facility_name has words ${facilityName}`,
       naics && beginsWithTerm('naics', naics),
@@ -336,11 +458,19 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       input.active_only && equalsTerm('active_only', true),
       program && equalsTerm('programs', program),
       input.has_violation && equalsTerm('has_violation', true),
+      input.sort_by && equalsTerm('sort_by', input.sort_by),
     ]);
     if (page.nextOffset !== undefined) {
       ctx.enrich({ nextOffset: page.nextOffset });
-      ctx.enrich.notice(continueGuidance(page.nextOffset));
     }
+    const notice = [
+      echoPlaceSpellingNotice('city', city, cityFmt),
+      echoPlaceSpellingNotice('county', countyStripped, countyFmt),
+      page.nextOffset !== undefined && continueGuidance(page.nextOffset),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (notice) ctx.enrich.notice(notice);
 
     ctx.log.info('epa_echo_search_facilities completed', {
       count: page.items.length,
@@ -398,6 +528,12 @@ export const echoSearchFacilitiesTool = tool('epa_echo_search_facilities', {
       }
       if (f.triReleasesTransfersInLbs !== undefined) {
         lines.push(`**TRI Releases+Transfers:** ${formatLbs(f.triReleasesTransfersInLbs)}`);
+      }
+      if (f.triOnSiteReleasesInLbs !== undefined) {
+        lines.push(`**TRI On-Site Releases:** ${formatLbs(f.triOnSiteReleasesInLbs)}`);
+      }
+      if (f.quartersInNoncompliance !== undefined) {
+        lines.push(`**Quarters in Noncompliance (3yr):** ${f.quartersInNoncompliance}`);
       }
       if (f.inspectionCount !== undefined) lines.push(`**Inspections:** ${f.inspectionCount}`);
       if (f.totalPenaltiesInDollars !== undefined) {

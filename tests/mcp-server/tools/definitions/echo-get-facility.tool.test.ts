@@ -15,10 +15,15 @@ import { describeLocationRendering, textOf } from '../../../helpers.js';
 import {
   DFR_BOEING_110017848105,
   DFR_BOEING_COMPLIANCE_SECTIONS_110017848105,
+  DFR_BOEING_NOTICES_110017848105,
   DFR_EFFLUENT_SERIES_S_R_AND_LIMIT_VIOLATION,
+  DFR_EMPTY_MALFORMED_12345,
+  DFR_FLINT_MI0002310,
   DFR_HPV_OPEN_110059763536,
   DFR_HPV_RESOLVED_110008170237,
+  DFR_PHILLIPS66_110007182360,
   DFR_SDWIS_WA5300484,
+  DFR_SDWIS_WA5389080,
 } from '../../../services/echo/echo-fixtures.js';
 
 const mockGetFacility = vi.fn();
@@ -35,13 +40,16 @@ vi.mock('@/services/echo/echo-service.js', async (importOriginal) => ({
 /** The slice argument a default call passes to getFacility. */
 const DEFAULT_SLICE = {
   drinkingWaterViolations: { limit: 25, offset: 0 },
+  informalActions: { limit: 25, offset: 0 },
   inspections: { limit: 25, offset: 0 },
   effluentExceedances: { limit: 10, offset: 0 },
   rcraViolations: { limit: 25, offset: 0 },
 };
 
-/** The #75 lists as a report with no effluent, RCRA, HPV, or Permits[] records yields them. */
+/** The #75/#101 lists as a report with no effluent, RCRA, HPV, Notices, or Permits[] records yields them. */
 const noComplianceDetail = {
+  informalActions: [],
+  informalActionsTotal: 0,
   effluentExceedances: [],
   effluentExceedancesTotal: 0,
   rcraViolations: [],
@@ -1285,6 +1293,8 @@ describe('echoGetFacilityTool', () => {
           programCompliance: [],
           inspections: [],
           inspectionsTotal: 0,
+          informalActions: [],
+          informalActionsTotal: 0,
           drinkingWaterViolations: [],
           drinkingWaterViolationsTotal: 0,
           formalActions: [],
@@ -1349,5 +1359,327 @@ describe('echoGetFacilityTool', () => {
   it('regression #61: names the NAICS output in the tool description', () => {
     expect(echoGetFacilityTool.description).toContain('NAICS industry codes');
     expect(echoGetFacilityTool.output.shape.naics.description).toContain('each code once');
+  });
+
+  describe('regression #90: unknown short numeric ID maps to facility_not_found', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each(['12345', '9999999'])(
+      'returns facility_not_found with recovery hint after one upstream request for %s',
+      async (id) => {
+        const { EchoService } = await vi.importActual<
+          typeof import('@/services/echo/echo-service.js')
+        >('@/services/echo/echo-service.js');
+        const echo = new EchoService(
+          { pkg: { name: '@cyanheads/epa-mcp-server', version: '0.0.0-test' } } as AppConfig,
+          {} as StorageService,
+        );
+        mockGetFacility.mockImplementation((rid: string, ctx: Context, slices: FacilitySlices) =>
+          echo.getFacility(rid, ctx, slices),
+        );
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(() =>
+            Promise.resolve(new Response(DFR_EMPTY_MALFORMED_12345, { status: 200 })),
+          );
+
+        const result = await runToolContract(echoGetFacilityTool, { registry_id: id });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32001,
+            data: {
+              reason: 'facility_not_found',
+              registryId: id,
+              recovery: {
+                hint: 'Verify the ID: find Registry IDs with epa_echo_search_facilities or PWSIDs with epa_water_search_systems, then retry.',
+              },
+            },
+          },
+        });
+        const text = textOf(result.content);
+        expect(text).toContain('facility_not_found');
+        expect(text).toContain('epa_echo_search_facilities');
+      },
+    );
+  });
+
+  describe('regression #101: leadAndCopper, sanitarySurveys, and informalActions', () => {
+    async function serveDfr(dfr: unknown) {
+      const { EchoService } = await vi.importActual<
+        typeof import('@/services/echo/echo-service.js')
+      >('@/services/echo/echo-service.js');
+      const echo = new EchoService(
+        { pkg: { name: '@cyanheads/epa-mcp-server', version: '0.0.0-test' } } as AppConfig,
+        {} as StorageService,
+      );
+      mockGetFacility.mockImplementation((id: string, ctx: Context, slices: FacilitySlices) =>
+        echo.getFacility(id, ctx, slices),
+      );
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify(
+              String(input).includes('get_dfr') ? dfr : { Results: { Facilities: [] } },
+            ),
+          ),
+        ),
+      );
+    }
+
+    const structured = (result: { structuredContent?: unknown }) =>
+      result.structuredContent as {
+        leadAndCopper?: {
+          leadActionLevel?: string;
+          copperActionLevel?: string;
+          leadSamples: Array<Record<string, unknown>>;
+          copperSamples: Array<Record<string, unknown>>;
+        };
+        sanitarySurveys?: Array<
+          { findings: Array<Record<string, unknown>> } & Record<string, unknown>
+        >;
+        informalActions: Array<Record<string, unknown>>;
+        informalActionsTotal: number;
+        informalActionsNextOffset?: number;
+        truncated?: boolean;
+        limitNotice?: string;
+      };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('renders Flint (MI0002310) lead/copper, sanitary surveys, and informal actions on both surfaces', async () => {
+      await serveDfr(DFR_FLINT_MI0002310);
+
+      const result = await runToolContract(echoGetFacilityTool, { registry_id: 'MI0002310' });
+
+      expect(result.isError).toBeFalsy();
+      const sc = structured(result);
+      expect(sc.leadAndCopper?.leadActionLevel).toBe('0.015 mg/L');
+      expect(sc.leadAndCopper?.leadSamples).toHaveLength(10);
+      expect(sc.leadAndCopper?.copperSamples).toEqual([]);
+      expect(sc.sanitarySurveys).toHaveLength(2);
+      expect(sc.informalActionsTotal).toBe(3);
+
+      const lines = textOf(result.content).split('\n');
+      expect(lines).toEqual(
+        expect.arrayContaining([
+          '### Informal Enforcement Actions (3)',
+          '- 11/16/2024 — SDWA MI0002310 — State Violation/Reminder Notice — State lead — ID 750 — official',
+          '### Lead and Copper (90th Percentile Sampled-Tap)',
+          '**Action Levels:** Lead 0.015 mg/L; Copper 1.3 mg/L',
+          '**Lead Samples (10)**',
+          '- 2026-01-01 - 2026-06-30 — MI0002310 — 0.003 mg/L',
+          '**Copper Samples (0)**',
+          '### Sanitary Surveys (2)',
+          '- 01/21/2026 — MI0002310 — Sanitary Survey, Complete — State',
+          '  - Distribution: S — Significant deficiencies.',
+          '  - Financial: S — Significant deficiencies.',
+        ]),
+      );
+    });
+
+    it('renders Phillips 66 (110007182360) 0 mg/L lead sample, copper exceedance, and unofficial/official notices', async () => {
+      await serveDfr(DFR_PHILLIPS66_110007182360);
+
+      const result = await runToolContract(echoGetFacilityTool, { registry_id: '110007182360' });
+
+      expect(result.isError).toBeFalsy();
+      const sc = structured(result);
+      expect(sc.leadAndCopper?.leadSamples).toHaveLength(6);
+      expect(sc.leadAndCopper?.copperSamples).toHaveLength(1);
+      expect(sc.informalActionsTotal).toBe(14);
+      const lines = textOf(result.content).split('\n');
+      expect(lines).toEqual(
+        expect.arrayContaining([
+          '- 2024-01-01 - 2024-12-31 — TX0200237 — 0 mg/L',
+          '**Copper Samples (1)**',
+          '- 2025-01-01 - 2025-06-30 — TX0200237 — 1.7026 mg/L',
+          '- 10/13/2025 — CWA TX0007536 — Base Program - No Further Action — State lead — ID TX-200282107 — unofficial',
+          '- 09/03/2025 — SDWA TX0200237 — State Violation/Reminder Notice — State lead — ID 1129 — official',
+        ]),
+      );
+    });
+
+    it('renders empty leadAndCopper and sanitarySurveys on SDWA system WA5389080, and omits them on non-SDWA Boeing', async () => {
+      await serveDfr({
+        Results: {
+          ...DFR_SDWIS_WA5389080.Results,
+          LeadAndCopperRule5Yr: {},
+          SanitarySurveys: {},
+          Notices: {},
+        },
+      });
+      const sdwaResult = await runToolContract(echoGetFacilityTool, { registry_id: 'WA5389080' });
+      expect(sdwaResult.isError).toBeFalsy();
+      expect(structured(sdwaResult).leadAndCopper).toEqual({ leadSamples: [], copperSamples: [] });
+      expect(structured(sdwaResult).sanitarySurveys).toEqual([]);
+      expect(textOf(sdwaResult.content).split('\n')).toEqual(
+        expect.arrayContaining([
+          '### Lead and Copper (90th Percentile Sampled-Tap)',
+          '**Lead Samples (0)**',
+          '**Copper Samples (0)**',
+          '### Sanitary Surveys (0)',
+        ]),
+      );
+      expect(textOf(sdwaResult.content)).not.toContain('### Informal Enforcement Actions');
+
+      vi.restoreAllMocks();
+      await serveDfr({
+        Results: {
+          ...DFR_BOEING_110017848105.Results,
+          ...DFR_BOEING_NOTICES_110017848105,
+        },
+      });
+      const boeingResult = await runToolContract(echoGetFacilityTool, {
+        registry_id: '110017848105',
+      });
+      expect(boeingResult.isError).toBeFalsy();
+      expect(structured(boeingResult)).not.toHaveProperty('leadAndCopper');
+      expect(structured(boeingResult)).not.toHaveProperty('sanitarySurveys');
+      expect(structured(boeingResult).informalActionsTotal).toBe(11);
+      expect(textOf(boeingResult.content)).not.toContain('### Lead and Copper');
+      expect(textOf(boeingResult.content)).not.toContain('### Sanitary Surveys');
+      expect(textOf(boeingResult.content)).toContain('### Informal Enforcement Actions (11)');
+    });
+
+    it('pages informalActions with offset, truncated flag, past-end empty page, and cap clamping', async () => {
+      await serveDfr(DFR_PHILLIPS66_110007182360);
+
+      const first = await runToolContract(echoGetFacilityTool, {
+        registry_id: '110007182360',
+        informal_actions_limit: 5,
+      });
+      expect(structured(first)).toMatchObject({
+        informalActionsTotal: 14,
+        informalActionsNextOffset: 5,
+        truncated: true,
+      });
+      expect(structured(first).informalActions).toHaveLength(5);
+      expect(textOf(first.content).split('\n')).toEqual(
+        expect.arrayContaining([
+          '### Informal Enforcement Actions (1–5 of 14)',
+          '**Next offset:** 5 (pass as informal_actions_offset)',
+          '**Truncated:** true',
+        ]),
+      );
+
+      const last = await runToolContract(echoGetFacilityTool, {
+        registry_id: '110007182360',
+        informal_actions_limit: 5,
+        informal_actions_offset: 10,
+      });
+      expect(structured(last).informalActions).toHaveLength(4);
+      expect(structured(last)).not.toHaveProperty('informalActionsNextOffset');
+      expect(structured(last)).not.toHaveProperty('truncated');
+      expect(textOf(last.content)).toContain('### Informal Enforcement Actions (11–14 of 14)');
+
+      const past = await runToolContract(echoGetFacilityTool, {
+        registry_id: '110007182360',
+        informal_actions_offset: 20,
+      });
+      expect(structured(past)).toMatchObject({
+        informalActions: [],
+        informalActionsTotal: 14,
+      });
+      expect(textOf(past.content)).toContain(
+        '### Informal Enforcement Actions (none on this page of 14)',
+      );
+
+      mockGetFacility.mockResolvedValue(fullProfile);
+      const clamped = await runToolContract(echoGetFacilityTool, {
+        registry_id: '110015969941',
+        informal_actions_limit: 5001,
+      });
+      const expectedNotice =
+        "informal_actions_limit 5001 is above this tool's cap of 5000, so at most 5000 records were returned.";
+      expect(mockGetFacility).toHaveBeenCalledWith('110015969941', expect.anything(), {
+        ...DEFAULT_SLICE,
+        informalActions: { limit: 5000, offset: 0 },
+      });
+      expect(structured(clamped).limitNotice).toBe(expectedNotice);
+      expect(textOf(clamped.content)).toContain(expectedNotice);
+    });
+
+    it.each([
+      ['a limit of 0', { informal_actions_limit: 0 }, 'informal_actions_limit'],
+      ['a negative offset', { informal_actions_offset: -1 }, 'informal_actions_offset'],
+    ])('rejects %s before any request', async (_label, args, field) => {
+      const result = await runToolContract(echoGetFacilityTool, {
+        registry_id: '110007182360',
+        ...args,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: { issues: [expect.objectContaining({ code: 'too_small', path: [field] })] },
+        },
+      });
+      expect(mockGetFacility).not.toHaveBeenCalled();
+    });
+
+    it('renders upstream text in leadAndCopper, sanitarySurveys, and informalActions literally without links, HTML, or headings', () => {
+      const value = 'A *plant* [name](https://example.com) <b>raw</b>\n# second line';
+      const source = (
+        echoGetFacilityTool.format!({
+          registryId: '1',
+          name: 'X',
+          programs: { air: false, water: false, rcra: false, tri: false, sdwa: false },
+          triFacilityIds: [],
+          naics: [],
+          programCompliance: [],
+          inspections: [],
+          inspectionsTotal: 0,
+          drinkingWaterViolations: [],
+          drinkingWaterViolationsTotal: 0,
+          formalActions: [],
+          ...noComplianceDetail,
+          informalActions: [{ actionType: value, enforcementId: value, official: false }],
+          informalActionsTotal: 1,
+          leadAndCopper: {
+            leadActionLevel: value,
+            leadSamples: [{ sourceId: value, value: 0.005, units: value, period: value }],
+            copperSamples: [],
+          },
+          sanitarySurveys: [
+            {
+              visitType: value,
+              agency: value,
+              findings: [{ category: 'Distribution', code: value, description: value }],
+            },
+          ],
+        })[0] as { text: string }
+      ).text;
+      const tokens = new MarkdownIt().parse(source, {});
+      const inline = tokens.flatMap((token) => token.children ?? []);
+
+      expect(inline.some((t) => t.type === 'link_open' || t.type === 'html_inline')).toBe(false);
+      // 1 facility heading + 3 new section headings, none injected by upstream text.
+      expect(tokens.filter((t) => t.type === 'heading_open')).toHaveLength(4);
+      const text = inline
+        .filter((t) => t.type === 'text')
+        .map((t) => t.content)
+        .join('\n');
+      // 10 interpolated upstream values across all three sections.
+      expect(text.split(value)).toHaveLength(11);
+    });
+
+    it('documents system-wide sampled-tap meaning on leadAndCopper and official-count rule on informalActions', () => {
+      expect(echoGetFacilityTool.output.shape.leadAndCopper.description).toMatch(
+        /system-wide.*not one home/i,
+      );
+      expect(echoGetFacilityTool.output.shape.informalActions.description).toContain(
+        'official: true',
+      );
+      expect(echoGetFacilityTool.output.shape.informalActions.description).toContain(
+        'programCompliance[].informalActions',
+      );
+    });
   });
 });

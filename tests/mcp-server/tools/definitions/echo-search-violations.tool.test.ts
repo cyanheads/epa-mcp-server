@@ -6,18 +6,23 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { echoGetFacilityTool } from '@/mcp-server/tools/definitions/echo-get-facility.tool.js';
 import { echoSearchViolationsTool } from '@/mcp-server/tools/definitions/echo-search-violations.tool.js';
-import { textOf } from '../../../helpers.js';
+import { expectLinearCpu, textOf } from '../../../helpers.js';
 
 const mockSearchViolations = vi.fn();
 
-vi.mock('@/services/echo/echo-service.js', () => ({
-  getEchoService: () => ({
-    searchViolations: mockSearchViolations,
-    getFacility: vi.fn(),
-    searchFacilities: vi.fn(),
-  }),
-}));
+vi.mock('@/services/echo/echo-service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/echo/echo-service.js')>();
+  return {
+    ...actual,
+    getEchoService: () => ({
+      searchViolations: mockSearchViolations,
+      getFacility: vi.fn(),
+      searchFacilities: vi.fn(),
+    }),
+  };
+});
 
 /**
  * Fixture reflecting the real get_qid response shape (regression #11): caseId comes from
@@ -192,6 +197,27 @@ describe('echoSearchViolationsTool', () => {
     expect(JSON.stringify(result.content)).toContain(hint);
     expect(mockSearchViolations).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['date_filed_start', '01/01/2020'],
+    ['date_filed_start', '2024-1-1'],
+    ['date_filed_end', '01/01/2020'],
+    ['date_filed_end', '2024-1-1'],
+  ])(
+    'regression #92: invalid %s (%s) reports only the YYYY-MM-DD message without a "Too big" prefix',
+    async (field, badValue) => {
+      const result = await runToolContract(echoSearchViolationsTool, {
+        state: 'LA',
+        [field]: badValue,
+      });
+      expect(result.isError).toBe(true);
+      const message = (result.structuredContent as { error?: { message?: string } }).error?.message;
+      expect(message).toContain(`${field}: Use the YYYY-MM-DD form, e.g. 2024-01-31.`);
+      expect(message).not.toContain('Too big');
+      expect(textOf(result.content)).not.toContain('Too big');
+      expect(mockSearchViolations).not.toHaveBeenCalled();
+    },
+  );
 
   it('accepts a leap day', async () => {
     mockSearchViolations.mockResolvedValue(servicePage([waCase], 1));
@@ -788,6 +814,184 @@ describe('echoSearchViolationsTool', () => {
         nextOffset: 50,
         notice: `${CRIMINAL_EXCLUSION_NOTICE} More records follow; call again with offset 50 to continue.`,
       });
+    });
+  });
+
+  describe('regression #97: sort_by on enforcement cases', () => {
+    it.each(['federal_penalty', 'date_filed'] as const)(
+      'forwards sort_by=%s to service and echoes it in effectiveQuery',
+      async (sortBy) => {
+        mockSearchViolations.mockResolvedValue(servicePage([waCase], 494));
+        const result = await runToolContract(echoSearchViolationsTool, {
+          state: 'LA',
+          sort_by: sortBy,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(mockSearchViolations).toHaveBeenCalledWith(
+          expect.objectContaining({ states: ['LA'], sortBy }),
+          expect.anything(),
+        );
+        expect(result.structuredContent).toMatchObject({
+          effectiveQuery: `state=LA; sort_by=${sortBy}`,
+        });
+      },
+    );
+
+    it('omits sort_by when unset and rejects unknown values at the schema', async () => {
+      mockSearchViolations.mockResolvedValue(servicePage([waCase], 1));
+      const result = await runToolContract(echoSearchViolationsTool, { state: 'LA' });
+      expect(mockSearchViolations.mock.calls[0]![0]).not.toHaveProperty('sortBy');
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: 'state=LA' });
+      expect(
+        echoSearchViolationsTool.input.safeParse({ state: 'LA', sort_by: 'case_id' }).success,
+      ).toBe(false);
+    });
+  });
+
+  describe('regression #99: registry_id filter and facility cross-references', () => {
+    it('checks a long registry_id in time linear in its length', () => {
+      const schema = echoSearchViolationsTool.input.shape.registry_id;
+      expectLinearCpu((value) => schema.safeParse(value));
+    }, 0);
+
+    it('scopes a search with registry_id alone, trims padding, and echoes registry_id=<id>', async () => {
+      mockSearchViolations.mockResolvedValue(servicePage([waCase], 31, { nextOffset: 25 }));
+      const result = await runToolContract(echoSearchViolationsTool, {
+        registry_id: ' 110000506079 ',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearchViolations).toHaveBeenCalledWith(
+        { registryId: '110000506079', caseType: 'all', limit: 25, offset: 0 },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 31,
+        effectiveQuery: 'registry_id=110000506079',
+        nextOffset: 25,
+      });
+    });
+
+    it('combines registry_id with state, zip_code, program, case_type, filing dates, and sort_by', async () => {
+      mockSearchViolations.mockResolvedValue(
+        servicePage([waCase], 5, { filedDateRange: { start: '2020-01-01', end: '2026-12-25' } }),
+      );
+      const result = await runToolContract(echoSearchViolationsTool, {
+        registry_id: '110000506079',
+        state: 'TX',
+        zip_code: '77507',
+        program: 'CAA',
+        case_type: 'civil',
+        date_filed_start: '2020-01-01',
+        sort_by: 'federal_penalty',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearchViolations).toHaveBeenCalledWith(
+        expect.objectContaining({
+          registryId: '110000506079',
+          states: ['TX'],
+          zipCodes: ['77507'],
+          program: 'CAA',
+          caseType: 'civil',
+          dateFiledStart: '2020-01-01',
+          sortBy: 'federal_penalty',
+        }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery:
+          'state=TX; zip_code=77507; registry_id=110000506079; program=CAA; case_type=civil; date_filed_start=2020-01-01; date_filed_end=2026-12-25; sort_by=federal_penalty',
+      });
+    });
+
+    it('treats blank registry_id as omitted so the scope check still applies', async () => {
+      const result = await runToolContract(echoSearchViolationsTool, { registry_id: '   ' });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'no_geographic_filter' },
+        },
+      });
+      expect(textOf(result.content)).toContain('registry_id');
+      expect(mockSearchViolations).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['program ID', 'TX0000004820100882'],
+      ['PWSID', 'WA5300484'],
+      ['comma pair', '110000506079,110017848105'],
+      ['11 digits', '11000050607'],
+      ['13 digits', '1100005060790'],
+      ['letters', '11000050607A'],
+    ])(
+      'rejects invalid registry_id (%s: %s) before any request, pointing to epa_echo_get_facility',
+      async (_label, badId) => {
+        const result = await runToolContract(echoSearchViolationsTool, { registry_id: badId });
+        expect(result.isError).toBe(true);
+        expect(textOf(result.content)).toContain('epa_echo_get_facility');
+        expect(mockSearchViolations).not.toHaveBeenCalled();
+      },
+    );
+
+    it('emits a notice on both surfaces when case_type is criminal with registry_id (no dates)', async () => {
+      mockSearchViolations.mockResolvedValue(servicePage([], 0));
+      const result = await runToolContract(echoSearchViolationsTool, {
+        registry_id: '110000506079',
+        case_type: 'criminal',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        cases: [],
+        totalCount: 0,
+        effectiveQuery: 'registry_id=110000506079; case_type=criminal',
+        notice: expect.stringContaining('facility ID'),
+      });
+      expect(textOf(result.content)).toContain('facility ID');
+    });
+
+    it('emits no criminal-facility notice for registry_id with case_type civil or all (no dates)', async () => {
+      for (const case_type of ['civil', 'all'] as const) {
+        mockSearchViolations.mockResolvedValue(servicePage([waCase], 1));
+        const result = await runToolContract(echoSearchViolationsTool, {
+          registry_id: '110000506079',
+          case_type,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).not.toHaveProperty('notice');
+      }
+    });
+
+    it('still rejects case_type criminal + registry_id + filing date as criminal_date_filter before any request', async () => {
+      const result = await runToolContract(echoSearchViolationsTool, {
+        registry_id: '110000506079',
+        case_type: 'criminal',
+        date_filed_start: '2020-01-01',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'criminal_date_filter' },
+        },
+      });
+      expect(mockSearchViolations).not.toHaveBeenCalled();
+    });
+
+    it('cross-references registry_id between epa_echo_search_violations and epa_echo_get_facility', () => {
+      expect(echoSearchViolationsTool.description).not.toContain(
+        "for a single known facility's enforcement history use epa_echo_get_facility instead",
+      );
+      expect(echoSearchViolationsTool.description).toContain('registry_id');
+      expect(echoGetFacilityTool.description).toContain('epa_echo_search_violations');
+      expect(echoGetFacilityTool.description).toContain('five-year');
+      expect(echoGetFacilityTool.output.shape.formalActions.description).toContain(
+        'epa_echo_search_violations',
+      );
+      const noGeoError = echoSearchViolationsTool.errors?.find(
+        (e) => e.reason === 'no_geographic_filter',
+      );
+      expect(noGeoError?.when).toContain('registry_id');
+      expect(noGeoError?.recovery).toContain('registry_id');
     });
   });
 });
